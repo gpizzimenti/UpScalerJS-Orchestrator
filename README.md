@@ -10,6 +10,33 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
 - Renders serialized in a queue, optional progress messages
 - Structured errors with code and diagnosis (network/CORS, HTTP, script)
 
+## Contents
+
+- [Requirements](#requirements)
+- [Protocol](#protocol)
+- [Actions](#actions)
+  - [`setup` — parameters](#setup--parameters)
+  - [`render` — parameters](#render--parameters)
+    - [`operation` object](#operation-object)
+    - [Render without setup](#render-without-setup)
+- [Models](#models)
+- [Error codes](#error-codes)
+  - [Load diagnosis (`details.attempts[]`)](#load-diagnosis-detailsattempts)
+- [Examples](#examples)
+  - [Promise helper for request/response](#promise-helper-for-requestresponse)
+  - [Render without setup](#render-without-setup-1)
+  - [Setup from CDN (default)](#setup-from-cdn-default)
+  - [Setup with local copies and CDN as backup](#setup-with-local-copies-and-cdn-as-backup)
+  - [Local-only setup, no CDN](#local-only-setup-no-cdn)
+  - [Setup with specific versions](#setup-with-specific-versions)
+  - [Render: 2× upscaling and deblurring, result in an `<img>`](#render-2-upscaling-and-deblurring-result-in-an-img)
+  - [Render from a user file, Blob output as WebP](#render-from-a-user-file-blob-output-as-webp)
+  - [Render with a progress bar](#render-with-a-progress-bar)
+  - [Custom UMD model](#custom-umd-model)
+  - [Error handling](#error-handling)
+- [Notes](#notes)
+- [Credits](#credits)
+
 ## Requirements
 
 - **Classic worker**: must be created **without** `{ type: 'module' }` (it uses `importScripts`).
