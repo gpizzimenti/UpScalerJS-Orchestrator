@@ -1,2 +1,312 @@
 # UpScalerJS-Orchestrator
-Web Worker orchestrator for UpscalerJS: lazy-loads models, chains AI upscaling/deblur/denoise ops off the main thread, returns img-ready output.
+
+
+A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread: it loads the library (and TensorFlow.js) from local paths or CDNs, applies a **sequence of operations** to an image (upscaling, deblurring, denoising, …) and returns the result ready for `img.src`.
+
+- Cascading fallback loading: given paths → jsDelivr → unpkg
+- 25 models (all those at [upscalerjs.com/models](https://upscalerjs.com/models)), downloaded **only when used** and then cached
+- Chained operations with no intermediate conversions (tensor → tensor)
+- Renders serialized in a queue, optional progress messages
+- Structured errors with code and diagnosis (network/CORS, HTTP, script)
+
+## Requirements
+
+- **Classic worker**: must be created **without** `{ type: 'module' }` (it uses `importScripts`).
+- A browser where `OffscreenCanvas`, `createImageBitmap` and `ImageData` are available in workers.
+- Network access to the CDNs (or local copies of the UMD scripts).
+
+```js
+const worker = new Worker('upscalerOrchestrator.ww.js'); // NOT { type: 'module' }
+```
+
+## Protocol
+
+Every message sent with `postMessage` is an object with an `action` property.
+
+**Request**
+
+```js
+{ action: 'setup' | 'render', requestId?: any, ...params }
+```
+
+**Response**
+
+```js
+{ action, requestId, status: 'success' | 'error' | 'progress', ...payload }
+// error:
+{ action, requestId, status: 'error', error: { code, message, details? } }
+```
+
+`requestId` is optional and echoed back unchanged: use it to match responses to requests.
+
+## Actions
+
+| action   | Description | Prerequisites |
+|----------|-------------|---------------|
+| `setup`  | Loads TensorFlow.js and UpscalerJS. Idempotent: calls after a successful setup answer with `alreadyLoaded: true`. | — |
+| `render` | Applies the `operations` to the image in order and returns the result. | successful `setup` |
+
+Any other `action` value returns `INVALID_ACTION`; a message without `action` returns `MISSING_ACTION`.
+
+### `setup` — parameters
+
+All optional.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `upscalerUrl` | `string \| string[]` | — | Path(s) of `upscaler.min.js` (UMD build). Tried in order, before the CDNs. Relative paths are resolved against the worker URL. |
+| `tfjsUrl` | `string \| string[]` | — | Path(s) of `tf.min.js`. Ignored if `tf` is already present in the worker. |
+| `useCdnFallback` | `boolean` | `true` | After the given paths, try jsDelivr and unpkg. With `false` only the given paths are used. |
+| `upscalerVersion` | `string` | `'1.0.0-beta.19'` | npm version, range or tag for the UpscalerJS CDN URLs (e.g. `'1.0.0-beta.19'`, `'^1.0.0-beta.19'`, `'latest'`). |
+| `tfjsVersion` | `string` | `'4.11.0'` | npm version, range or tag for the TensorFlow.js CDN URLs. |
+
+Versions apply **only** to CDN URLs, not to local paths. The defaults are aligned: `upscaler@1.0.0-beta.19` declares the peerDependency `@tensorflow/tfjs ~4.11.0`.
+
+**Success response**
+
+| Field | Description |
+|-------|-------------|
+| `alreadyLoaded` | `true` if setup had already completed |
+| `sources` | `{ tfjs, upscaler }`: URLs actually loaded (`tfjs: 'preloaded'` if already present) |
+| `requestedVersions` | `{ upscaler, tfjs }` used for the CDNs (`null` with `useCdnFallback: false`) |
+| `tfVersion` | loaded TensorFlow.js version |
+| `availableModels` | model names usable in `render` |
+| `loadedModels` | models already cached (only with `alreadyLoaded: true`) |
+| `failedAttempts` | sources that failed before the successful one (shows whether the fallback kicked in) |
+
+### `render` — parameters
+
+| Parameter | Type | Required | Default | Values / notes |
+|-----------|------|:---:|---------|----------------|
+| `image` | `ImageBitmap \| ImageData \| Blob \| File \| string` | ✔ | — | `ImageBitmap` recommended (transferred without copying). `string` = URL or data URL, downloaded with `fetch` (cross-origin requires CORS; relative URLs are resolved against the **worker** URL, not the page). |
+| `operations` | `object[]` | ✔ | — | Non-empty array, executed in the given order. See the next table. |
+| `outputFormat` | `string` | | `'dataURL'` | `'dataURL'` (assignable to `img.src`) \| `'blob'` |
+| `outputType` | `string` | | `'image/png'` | Any `image/*` MIME type supported by `OffscreenCanvas.convertToBlob` (`image/png`, `image/jpeg`, `image/webp`) |
+| `outputQuality` | `number` | | — | `0`…`1`, only for `image/jpeg` and `image/webp` |
+| `reportProgress` | `boolean` | | `false` | Sends intermediate messages with `status: 'progress'` (only for operations with `patchSize`) |
+
+#### `operation` object
+
+| Property | Type | Default | Values / notes |
+|----------|------|---------|----------------|
+| `model` | `string \| { urls, global }` | `'ESRGANSlim2x'` | Name of a [registered model](#models), or a custom UMD model: `{ urls: string \| string[], global: 'GlobalName' }` |
+| `modelVersion` | `string` | registry version | Overrides the npm version used for the model's CDN URLs |
+| `patchSize` | `number \| null` | `64` | Integer > 0: process in tiles (less memory, responsive UI). `null` = whole image at once. For MAXIM models use multiples of 64. |
+| `padding` | `number` | `4` | Integer ≥ 0 and < `patchSize / 2`; reduces artifacts at tile edges |
+
+Omitted properties take their default, so `{}` is equivalent to `{ model: 'ESRGANSlim2x', patchSize: 64, padding: 4 }`.
+
+**Success response**
+
+| Field | Description |
+|-------|-------------|
+| `image` | data URL (`string`) or `Blob`, depending on `outputFormat` |
+| `width`, `height` | final size in pixels |
+| `mimeType` | actual MIME type of the produced image |
+| `steps` | `[{ index, model, inputSize: {width,height}, outputSize: {width,height}, ms }]` |
+| `totalMs` | total duration, including decoding and encoding |
+
+**Progress message** (with `reportProgress: true`)
+
+```js
+{ action: 'render', requestId, status: 'progress', step, totalSteps, model, progress /* 0..1 */ }
+```
+
+## Models
+
+The name to use in `model` is the global name of the UMD build. It is also accepted with the `UpscalerJS` prefix (e.g. `'UpscalerJSMaximDeblurring'`); `'default'` is equivalent to `'DefaultUpscalerJSModel'`.
+
+| Category | npm package | Version | `model` names | Scale |
+|----------|-------------|---------|---------------|-------|
+| Upscaling | `@upscalerjs/esrgan-slim` | 1.0.0 | `ESRGANSlim2x`, `ESRGANSlim3x`, `ESRGANSlim4x`, `ESRGANSlim8x` | 2× 3× 4× 8× |
+| Upscaling | `@upscalerjs/esrgan-medium` | 1.0.0 | `ESRGANMedium2x`, `ESRGANMedium3x`, `ESRGANMedium4x`, `ESRGANMedium8x` | 2× 3× 4× 8× |
+| Upscaling | `@upscalerjs/esrgan-thick` | 1.0.0 | `ESRGANThick2x`, `ESRGANThick3x`, `ESRGANThick4x`, `ESRGANThick8x` | 2× 3× 4× 8× |
+| Upscaling | `@upscalerjs/esrgan-legacy` | 1.0.0 | `ESRGANLegacyDiv2kX2`, `ESRGANLegacyDiv2kX3`, `ESRGANLegacyDiv2kX4` | 2× 3× 4× |
+| Upscaling | `@upscalerjs/esrgan-legacy` | 1.0.0 | `ESRGANLegacyPSNRSmall`, `ESRGANLegacyGANS` | not verified |
+| Upscaling | `@upscalerjs/default-model` | 1.0.0 | `DefaultUpscalerJSModel` | not verified |
+| Deblurring | `@upscalerjs/maxim-deblurring` | 0.1.0 | `MaximDeblurring` | 1× |
+| Dehazing | `@upscalerjs/maxim-dehazing-indoor` | 0.1.0 | `MaximDehazingIndoor` | 1× |
+| Dehazing | `@upscalerjs/maxim-dehazing-outdoor` | 0.1.0 | `MaximDehazingOutdoor` | 1× |
+| Denoising | `@upscalerjs/maxim-denoising` | 0.1.0 | `MaximDenoising` | 1× |
+| Deraining | `@upscalerjs/maxim-deraining` | 0.1.0 | `MaximDeraining` | 1× |
+| Low light | `@upscalerjs/maxim-enhancement` | 0.1.0 | `MaximEnhancement` | 1× |
+| Retouching | `@upscalerjs/maxim-retouching` | 0.1.0 | `MaximRetouching` | 1× |
+
+A model's script is downloaded the first time an operation requests it and stays cached for later renders. The first render with a new model is therefore slower.
+
+## Error codes
+
+| Code | Action | Cause |
+|------|--------|-------|
+| `INVALID_MESSAGE` | — | The message is not an object |
+| `MISSING_ACTION` | — | `action` missing or empty |
+| `INVALID_ACTION` | — | `action` other than `setup`/`render` (`details.allowed`) |
+| `INVALID_PARAMS` | both | Missing or wrongly typed parameter, invalid URL or version (`details.index` for operations) |
+| `UNSUPPORTED_WORKER` | setup | Worker created as a module |
+| `IMPORT_FAILED` | setup | No source could be loaded (`details.attempts`) |
+| `NOT_READY` | render | `setup` not run or not successful |
+| `UNSUPPORTED_ENV` | render | APIs missing in the worker (`OffscreenCanvas`, `createImageBitmap`, `ImageData`) |
+| `IMAGE_DECODE_FAILED` | render | Image could not be downloaded or decoded |
+| `MODEL_LOAD_FAILED` | render | Model UMD script not loaded (`details.model`, `details.attempts`) |
+| `RENDER_FAILED` | render | Error during an operation (`details.step`, `details.model`) |
+| `OUTPUT_ENCODE_FAILED` | render | Error while encoding the final image |
+| `UNEXPECTED_ERROR` | — | Unclassified error |
+
+### Load diagnosis (`details.attempts[]`)
+
+| `reason` | Meaning |
+|----------|---------|
+| `network_or_cors` | No network, DNS, CORS or CSP block. The browser does not expose the exact cause to scripts: check the console. |
+| `http_error` | The server answered with a non-2xx status (`httpStatus`, `statusText`) |
+| `script_error` | File is downloadable but execution fails (wrong MIME type, syntax error; `contentType`) |
+| `missing_global` | Script ran but did not define the expected global |
+
+## Examples
+
+### Promise helper for request/response
+
+```js
+const worker = new Worker('/js/upscalerOrchestrator.ww.js');
+let nextId = 0;
+const pending = new Map();
+
+worker.onmessage = ({ data }) => {
+  const p = pending.get(data.requestId);
+  if (!p) return;
+  if (data.status === 'progress') return p.onProgress?.(data);
+  pending.delete(data.requestId);
+  data.status === 'success' ? p.resolve(data) : p.reject(data.error);
+};
+
+function send(message, transfer = [], onProgress) {
+  const requestId = ++nextId;
+  return new Promise((resolve, reject) => {
+    pending.set(requestId, { resolve, reject, onProgress });
+    worker.postMessage({ ...message, requestId }, transfer);
+  });
+}
+```
+
+### Setup from CDN (default)
+
+```js
+const info = await send({ action: 'setup' });
+console.log(info.sources, info.availableModels);
+```
+
+### Setup with local copies and CDN as backup
+
+```js
+await send({
+  action: 'setup',
+  tfjsUrl: '/js/lib/tf.min.js',
+  upscalerUrl: ['/js/lib/upscaler.min.js', '/static/upscaler.min.js']
+});
+```
+
+### Local-only setup, no CDN
+
+```js
+await send({
+  action: 'setup',
+  tfjsUrl: '/js/lib/tf.min.js',
+  upscalerUrl: '/js/lib/upscaler.min.js',
+  useCdnFallback: false
+});
+```
+
+### Setup with specific versions
+
+```js
+await send({ action: 'setup', upscalerVersion: '1.0.0-beta.19', tfjsVersion: '4.11.0' });
+```
+
+### Render: 2× upscaling and deblurring, result in an `<img>`
+
+```js
+const img = document.querySelector('#source');
+const bitmap = await createImageBitmap(img);
+
+const result = await send({
+  action: 'render',
+  image: bitmap,
+  operations: [
+    { model: 'ESRGANSlim2x', patchSize: 64, padding: 4 },
+    { model: 'MaximDeblurring' }
+  ]
+}, [bitmap]); // bitmap transferred, not copied
+
+document.querySelector('#result').src = result.image;
+console.table(result.steps);
+```
+
+### Render from a user file, Blob output as WebP
+
+```js
+input.addEventListener('change', async () => {
+  const file = input.files[0];
+  const { image, width, height } = await send({
+    action: 'render',
+    image: file,
+    operations: [{ model: 'ESRGANMedium4x' }],
+    outputFormat: 'blob',
+    outputType: 'image/webp',
+    outputQuality: 0.9
+  });
+  const url = URL.createObjectURL(image);
+  preview.src = url;
+  preview.onload = () => URL.revokeObjectURL(url);
+});
+```
+
+### Render with a progress bar
+
+```js
+const result = await send(
+  { action: 'render', image: '/img/photo.jpg', operations: [{}, { model: 'MaximDenoising' }], reportProgress: true },
+  [],
+  ({ step, totalSteps, progress }) => {
+    bar.value = (step + progress) / totalSteps;
+  }
+);
+```
+
+### Custom UMD model
+
+```js
+await send({
+  action: 'render',
+  image: bitmap,
+  operations: [{
+    model: { urls: '/js/models/my-model.min.js', global: 'MyModel' },
+    patchSize: 128,
+    padding: 8
+  }]
+}, [bitmap]);
+```
+
+### Error handling
+
+```js
+try {
+  await send({ action: 'render', image: bitmap, operations: [{ model: 'ESRGANThick8x' }] }, [bitmap]);
+} catch (err) {
+  switch (err.code) {
+    case 'NOT_READY':         /* run setup first */ break;
+    case 'MODEL_LOAD_FAILED': console.warn(err.details.attempts); break;
+    case 'RENDER_FAILED':     console.error(`step ${err.details.step}`, err.message); break;
+    default:                  console.error(err.code, err.message);
+  }
+}
+```
+
+## Notes
+
+- **Memory**: the final size is the product of the scale factors in the chain (e.g. 1000 px with `ESRGANSlim4x` → 4000 px). 8× variants and chains of several upscalings can exhaust GPU memory and crash the tab without the worker being able to catch the error.
+- **Render queue**: one render at a time; a failed render does not block the next ones.
+- **MAXIM**: unquantized models, heavier and slower than ESRGAN; not yet verified with `upscaler@1.0.0-beta.19`.
+- **`image` as a cross-origin URL**: the server must allow CORS, otherwise `IMAGE_DECODE_FAILED`.
+
+## Credits
+
+Code and documentation built with the assistance of [Claude](https://claude.ai) (Anthropic).
