@@ -1,7 +1,7 @@
 # UpscalerJS-Orchestrator
 
 
-A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread: it loads the library (and [TensorFlow.js](https://www.tensorflow.org/)) from local paths or CDNs, applies a configurable **sequence of operations** to an image (upscaling, deblurring, denoising, …) and returns the result ready for `img.src`.
+A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread: it loads the library (and [TensorFlow.js](https://www.tensorflow.org/js)) from local paths or CDNs, applies a configurable **sequence of operations** to an image (upscaling, deblurring, denoising, …) and returns the result ready for `img.src`.
 
 - Cascading fallback loading: given paths → jsDelivr → unpkg
 - 25 models (all those at [upscalerjs.com/models](https://upscalerjs.com/models)), downloaded **only when used** and then cached
