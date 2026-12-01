@@ -75,14 +75,16 @@
  *   script_error     file is downloadable but importScripts fails (wrong MIME, syntax error)
  *   missing_global   script ran but did not define the expected global
  */
-'use strict';
 
-const ALLOWED_ACTIONS = Object.freeze(['setup', 'render']);
+// biome-ignore lint/suspicious/noRedundantUseStrict: no explanation
+"use strict";
+
+const ALLOWED_ACTIONS = Object.freeze(["setup", "render"]);
 
 // Aligned default versions: upscaler 1.0.0-beta.19 declares peerDependency @tensorflow/tfjs ~4.11.0
 const DEFAULT_VERSIONS = Object.freeze({
-  upscaler: '1.0.0-beta.19',
-  tfjs: '4.11.0'
+	upscaler: "1.0.0-beta.19",
+	tfjs: "4.11.0",
 });
 
 // Characters allowed in an npm version/range/tag usable in a CDN URL
@@ -90,14 +92,14 @@ const DEFAULT_VERSIONS = Object.freeze({
 const VERSION_PATTERN = /^[0-9A-Za-z.\-+~^]{1,64}$/;
 
 const CDN_BUILDERS = Object.freeze({
-  tfjs: (v) => [
-    `https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@${v}/dist/tf.min.js`,
-    `https://unpkg.com/@tensorflow/tfjs@${v}/dist/tf.min.js`
-  ],
-  upscaler: (v) => [
-    `https://cdn.jsdelivr.net/npm/upscaler@${v}/dist/browser/umd/upscaler.min.js`,
-    `https://unpkg.com/upscaler@${v}/dist/browser/umd/upscaler.min.js`
-  ]
+	tfjs: (v) => [
+		`https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@${v}/dist/tf.min.js`,
+		`https://unpkg.com/@tensorflow/tfjs@${v}/dist/tf.min.js`,
+	],
+	upscaler: (v) => [
+		`https://cdn.jsdelivr.net/npm/upscaler@${v}/dist/browser/umd/upscaler.min.js`,
+		`https://unpkg.com/upscaler@${v}/dist/browser/umd/upscaler.min.js`,
+	],
 });
 
 /**
@@ -108,44 +110,98 @@ const CDN_BUILDERS = Object.freeze({
  * operation requests it, then it stays cached in the worker.
  */
 const MODEL_REGISTRY = (() => {
-  const reg = {};
-  const add = (name, pkg, version, file, extra = {}) => {
-    reg[name] = Object.freeze({ pkg, version, file, globals: [name], ...extra });
-  };
+	const reg = {};
+	const add = (name, pkg, version, file, extra = {}) => {
+		reg[name] = Object.freeze({
+			pkg,
+			version,
+			file,
+			globals: [name],
+			...extra,
+		});
+	};
 
-  // Upscaling: ESRGAN slim / medium / thick, scale 2x 3x 4x 8x (@1.0.0)
-  for (const [family, dir] of [['Slim', 'esrgan-slim'], ['Medium', 'esrgan-medium'], ['Thick', 'esrgan-thick']]) {
-    for (const scale of [2, 3, 4, 8]) {
-      add(`ESRGAN${family}${scale}x`, `@upscalerjs/${dir}`, '1.0.0',
-        `dist/umd/models/${dir}/src/x${scale}/index.min.js`, { scale });
-    }
-  }
+	// Upscaling: ESRGAN slim / medium / thick, scale 2x 3x 4x 8x (@1.0.0)
+	for (const [family, dir] of [
+		["Slim", "esrgan-slim"],
+		["Medium", "esrgan-medium"],
+		["Thick", "esrgan-thick"],
+	]) {
+		for (const scale of [2, 3, 4, 8]) {
+			add(
+				`ESRGAN${family}${scale}x`,
+				`@upscalerjs/${dir}`,
+				"1.0.0",
+				`dist/umd/models/${dir}/src/x${scale}/index.min.js`,
+				{ scale },
+			);
+		}
+	}
 
-  // Upscaling: ESRGAN legacy (@1.0.0)
-  const legacy = '@upscalerjs/esrgan-legacy';
-  add('ESRGANLegacyDiv2kX2', legacy, '1.0.0', 'dist/umd/models/esrgan-legacy/src/div2k/x2/index.min.js', { scale: 2 });
-  add('ESRGANLegacyDiv2kX3', legacy, '1.0.0', 'dist/umd/models/esrgan-legacy/src/div2k/x3/index.min.js', { scale: 3 });
-  add('ESRGANLegacyDiv2kX4', legacy, '1.0.0', 'dist/umd/models/esrgan-legacy/src/div2k/x4/index.min.js', { scale: 4 });
-  add('ESRGANLegacyPSNRSmall', legacy, '1.0.0', 'dist/umd/models/esrgan-legacy/src/psnr-small/index.min.js');
-  add('ESRGANLegacyGANS', legacy, '1.0.0', 'dist/umd/models/esrgan-legacy/src/gans/index.min.js');
+	// Upscaling: ESRGAN legacy (@1.0.0)
+	const legacy = "@upscalerjs/esrgan-legacy";
+	add(
+		"ESRGANLegacyDiv2kX2",
+		legacy,
+		"1.0.0",
+		"dist/umd/models/esrgan-legacy/src/div2k/x2/index.min.js",
+		{ scale: 2 },
+	);
+	add(
+		"ESRGANLegacyDiv2kX3",
+		legacy,
+		"1.0.0",
+		"dist/umd/models/esrgan-legacy/src/div2k/x3/index.min.js",
+		{ scale: 3 },
+	);
+	add(
+		"ESRGANLegacyDiv2kX4",
+		legacy,
+		"1.0.0",
+		"dist/umd/models/esrgan-legacy/src/div2k/x4/index.min.js",
+		{ scale: 4 },
+	);
+	add(
+		"ESRGANLegacyPSNRSmall",
+		legacy,
+		"1.0.0",
+		"dist/umd/models/esrgan-legacy/src/psnr-small/index.min.js",
+	);
+	add(
+		"ESRGANLegacyGANS",
+		legacy,
+		"1.0.0",
+		"dist/umd/models/esrgan-legacy/src/gans/index.min.js",
+	);
 
-  // Upscaling: default model (@1.0.0)
-  add('DefaultUpscalerJSModel', '@upscalerjs/default-model', '1.0.0', 'dist/umd/index.min.js');
+	// Upscaling: default model (@1.0.0)
+	add(
+		"DefaultUpscalerJSModel",
+		"@upscalerjs/default-model",
+		"1.0.0",
+		"dist/umd/index.min.js",
+	);
 
-  // MAXIM: deblurring, dehazing, denoising, deraining, low light, retouching (@0.1.0, scale 1x)
-  for (const [name, dir] of [
-    ['MaximDeblurring', 'maxim-deblurring'],
-    ['MaximDehazingIndoor', 'maxim-dehazing-indoor'],
-    ['MaximDehazingOutdoor', 'maxim-dehazing-outdoor'],
-    ['MaximDenoising', 'maxim-denoising'],
-    ['MaximDeraining', 'maxim-deraining'],
-    ['MaximEnhancement', 'maxim-enhancement'],
-    ['MaximRetouching', 'maxim-retouching']
-  ]) {
-    add(name, `@upscalerjs/${dir}`, '0.1.0', `dist/umd/models/${dir}/src/umd.min.js`, { scale: 1 });
-  }
+	// MAXIM: deblurring, dehazing, denoising, deraining, low light, retouching (@0.1.0, scale 1x)
+	for (const [name, dir] of [
+		["MaximDeblurring", "maxim-deblurring"],
+		["MaximDehazingIndoor", "maxim-dehazing-indoor"],
+		["MaximDehazingOutdoor", "maxim-dehazing-outdoor"],
+		["MaximDenoising", "maxim-denoising"],
+		["MaximDeraining", "maxim-deraining"],
+		["MaximEnhancement", "maxim-enhancement"],
+		["MaximRetouching", "maxim-retouching"],
+	]) {
+		add(
+			name,
+			`@upscalerjs/${dir}`,
+			"0.1.0",
+			`dist/umd/models/${dir}/src/umd.min.js`,
+			{ scale: 1 },
+		);
+	}
 
-  return Object.freeze(reg);
+	return Object.freeze(reg);
 })();
 
 /**
@@ -154,89 +210,97 @@ const MODEL_REGISTRY = (() => {
  * and the 'default' alias for DefaultUpscalerJSModel.
  */
 function resolveModelName(requested) {
-  if (MODEL_REGISTRY[requested]) return requested;
-  if (requested === 'default') return 'DefaultUpscalerJSModel';
-  const stripped = requested.replace(/^UpscalerJS/, '');
-  return MODEL_REGISTRY[stripped] ? stripped : null;
+	if (MODEL_REGISTRY[requested]) return requested;
+	if (requested === "default") return "DefaultUpscalerJSModel";
+	const stripped = requested.replace(/^UpscalerJS/, "");
+	return MODEL_REGISTRY[stripped] ? stripped : null;
 }
 
 const DEFAULT_OPERATION = Object.freeze({
-  model: 'ESRGANSlim2x',
-  patchSize: 64,
-  padding: 4
+	model: "ESRGANSlim2x",
+	patchSize: 64,
+	padding: 4,
 });
 
-const OUTPUT_FORMATS = Object.freeze(['dataURL', 'blob']);
+const OUTPUT_FORMATS = Object.freeze(["dataURL", "blob"]);
 
 // Candidate global names exposed by the UpscalerJS UMD build
-const UPSCALER_GLOBALS = ['Upscaler', 'UpscalerJS'];
+const UPSCALER_GLOBALS = ["Upscaler", "UpscalerJS"];
 
 const state = {
-  ready: false,
-  UpscalerCtor: null,
-  sources: null,     // { tfjs, upscaler } URLs actually loaded
-  setupPromise: null, // serializes concurrent setups
-  models: new Map(),    // model key -> { definition, url }
-  upscalers: new Map(), // model key -> Upscaler instance
-  renderQueue: Promise.resolve() // serializes renders
+	ready: false,
+	UpscalerCtor: null,
+	sources: null, // { tfjs, upscaler } URLs actually loaded
+	setupPromise: null, // serializes concurrent setups
+	models: new Map(), // model key -> { definition, url }
+	upscalers: new Map(), // model key -> Upscaler instance
+	renderQueue: Promise.resolve(), // serializes renders
 };
 
 // ─── Utility ────────────────────────────────────────────────────────────────
 
 class OrchestratorError extends Error {
-  constructor(code, message, details) {
-    super(message);
-    this.name = 'OrchestratorError';
-    this.code = code;
-    this.details = details;
-  }
+	constructor(code, message, details) {
+		super(message);
+		this.name = "OrchestratorError";
+		this.code = code;
+		this.details = details;
+	}
 }
 
 function reply(action, requestId, payload) {
-  self.postMessage({ action, requestId, ...payload });
+	self.postMessage({ action, requestId, ...payload });
 }
 
 function replyError(action, requestId, err) {
-  const isKnown = err instanceof OrchestratorError;
-  reply(action, requestId, {
-    status: 'error',
-    error: {
-      code: isKnown ? err.code : 'UNEXPECTED_ERROR',
-      message: err && err.message ? err.message : String(err),
-      ...(isKnown && err.details !== undefined ? { details: err.details } : {})
-    }
-  });
+	const isKnown = err instanceof OrchestratorError;
+	reply(action, requestId, {
+		status: "error",
+		error: {
+			code: isKnown ? err.code : "UNEXPECTED_ERROR",
+			message: err?.message ? err.message : String(err),
+			...(isKnown && err.details !== undefined ? { details: err.details } : {}),
+		},
+	});
 }
 
 /** Normalizes string | string[] | undefined into an array of absolute URLs. */
 function normalizeUrls(value, paramName) {
-  if (value === undefined || value === null) return [];
-  const list = Array.isArray(value) ? value : [value];
-  return list.map((u, i) => {
-    if (typeof u !== 'string' || u.trim() === '') {
-      throw new OrchestratorError('INVALID_PARAMS',
-        `${paramName}${Array.isArray(value) ? `[${i}]` : ''} must be a non-empty string`);
-    }
-    try {
-      return new URL(u.trim(), self.location.href).href;
-    } catch (_) {
-      throw new OrchestratorError('INVALID_PARAMS', `${paramName}: invalid URL "${u}"`);
-    }
-  });
+	if (value === undefined || value === null) return [];
+	const list = Array.isArray(value) ? value : [value];
+	return list.map((u, i) => {
+		if (typeof u !== "string" || u.trim() === "") {
+			throw new OrchestratorError(
+				"INVALID_PARAMS",
+				`${paramName}${Array.isArray(value) ? `[${i}]` : ""} must be a non-empty string`,
+			);
+		}
+		try {
+			return new URL(u.trim(), self.location.href).href;
+		} catch (_) {
+			throw new OrchestratorError(
+				"INVALID_PARAMS",
+				`${paramName}: invalid URL "${u}"`,
+			);
+		}
+	});
 }
 
 /** Validates an optional version; returns the default when missing. */
 function normalizeVersion(value, paramName, fallback) {
-  if (value === undefined || value === null) return fallback;
-  if (typeof value !== 'string' || !VERSION_PATTERN.test(value.trim())) {
-    throw new OrchestratorError('INVALID_PARAMS',
-      `${paramName} is invalid: "${String(value)}"`, { expected: VERSION_PATTERN.source });
-  }
-  return encodeURIComponent(value.trim()).replace(/%5E/gi, '^');
+	if (value === undefined || value === null) return fallback;
+	if (typeof value !== "string" || !VERSION_PATTERN.test(value.trim())) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			`${paramName} is invalid: "${String(value)}"`,
+			{ expected: VERSION_PATTERN.source },
+		);
+	}
+	return encodeURIComponent(value.trim()).replace(/%5E/gi, "^");
 }
 
 function dedupe(list) {
-  return [...new Set(list)];
+	return [...new Set(list)];
 }
 
 /**
@@ -246,24 +310,31 @@ function dedupe(list) {
  * only the diagnosis. The real reason stays visible in the browser console.
  */
 async function diagnose(url, importError) {
-  const base = {
-    url,
-    importError: importError && importError.message ? importError.message : String(importError)
-  };
-  try {
-    const res = await fetch(url, { method: 'GET', cache: 'no-store' });
-    if (!res.ok) {
-      return { ...base, reason: 'http_error', httpStatus: res.status, statusText: res.statusText };
-    }
-    return {
-      ...base,
-      reason: 'script_error',
-      httpStatus: res.status,
-      contentType: res.headers.get('content-type')
-    };
-  } catch (fetchErr) {
-    return { ...base, reason: 'network_or_cors', fetchError: fetchErr.message };
-  }
+	const base = {
+		url,
+		importError: importError?.message
+			? importError.message
+			: String(importError),
+	};
+	try {
+		const res = await fetch(url, { method: "GET", cache: "no-store" });
+		if (!res.ok) {
+			return {
+				...base,
+				reason: "http_error",
+				httpStatus: res.status,
+				statusText: res.statusText,
+			};
+		}
+		return {
+			...base,
+			reason: "script_error",
+			httpStatus: res.status,
+			contentType: res.headers.get("content-type"),
+		};
+	} catch (fetchErr) {
+		return { ...base, reason: "network_or_cors", fetchError: fetchErr.message };
+	}
 }
 
 /**
@@ -271,425 +342,571 @@ async function diagnose(url, importError) {
  * @returns {Promise<{url: string, value: any, attempts: object[]}>}
  */
 async function loadFirstAvailable(urls, resolveGlobal, label) {
-  const attempts = [];
-  for (const url of urls) {
-    try {
-      self.importScripts(url); // synchronous, throws NetworkError / SyntaxError
-    } catch (err) {
-      attempts.push(await diagnose(url, err));
-      continue;
-    }
-    const value = resolveGlobal();
-    if (value) return { url, value, attempts };
-    attempts.push({ url, reason: 'missing_global' });
-  }
-  throw new OrchestratorError('IMPORT_FAILED',
-    `Unable to load ${label} from any of the ${urls.length} sources`,
-    { library: label, attempts });
+	const attempts = [];
+	for (const url of urls) {
+		try {
+			self.importScripts(url); // synchronous, throws NetworkError / SyntaxError
+		} catch (err) {
+			attempts.push(await diagnose(url, err));
+			continue;
+		}
+		const value = resolveGlobal();
+		if (value) return { url, value, attempts };
+		attempts.push({ url, reason: "missing_global" });
+	}
+	throw new OrchestratorError(
+		"IMPORT_FAILED",
+		`Unable to load ${label} from any of the ${urls.length} sources`,
+		{ library: label, attempts },
+	);
 }
 
 function resolveTf() {
-  return self.tf && typeof self.tf.ready === 'function' ? self.tf : null;
+	return self.tf && typeof self.tf.ready === "function" ? self.tf : null;
 }
 
 function resolveUpscaler() {
-  for (const name of UPSCALER_GLOBALS) {
-    const g = self[name];
-    if (typeof g === 'function') return g;
-    if (g && typeof g.default === 'function') return g.default;
-  }
-  return null;
+	for (const name of UPSCALER_GLOBALS) {
+		const g = self[name];
+		if (typeof g === "function") return g;
+		if (g && typeof g.default === "function") return g.default;
+	}
+	return null;
 }
 
 // ─── Actions ────────────────────────────────────────────────────────────────
 
 async function doSetup(params) {
-  if (typeof self.importScripts !== 'function') {
-    throw new OrchestratorError('UNSUPPORTED_WORKER',
-      'importScripts unavailable: create the worker without { type: "module" }');
-  }
+	if (typeof self.importScripts !== "function") {
+		throw new OrchestratorError(
+			"UNSUPPORTED_WORKER",
+			'importScripts unavailable: create the worker without { type: "module" }',
+		);
+	}
 
-  const { upscalerUrl, tfjsUrl, useCdnFallback = true } = params;
-  if (typeof useCdnFallback !== 'boolean') {
-    throw new OrchestratorError('INVALID_PARAMS', 'useCdnFallback must be a boolean');
-  }
-  const versions = {
-    upscaler: normalizeVersion(params.upscalerVersion, 'upscalerVersion', DEFAULT_VERSIONS.upscaler),
-    tfjs: normalizeVersion(params.tfjsVersion, 'tfjsVersion', DEFAULT_VERSIONS.tfjs)
-  };
+	const { upscalerUrl, tfjsUrl, useCdnFallback = true } = params;
+	if (typeof useCdnFallback !== "boolean") {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"useCdnFallback must be a boolean",
+		);
+	}
+	const versions = {
+		upscaler: normalizeVersion(
+			params.upscalerVersion,
+			"upscalerVersion",
+			DEFAULT_VERSIONS.upscaler,
+		),
+		tfjs: normalizeVersion(
+			params.tfjsVersion,
+			"tfjsVersion",
+			DEFAULT_VERSIONS.tfjs,
+		),
+	};
 
-  const upscalerUrls = dedupe([
-    ...normalizeUrls(upscalerUrl, 'upscalerUrl'),
-    ...(useCdnFallback ? CDN_BUILDERS.upscaler(versions.upscaler) : [])
-  ]);
-  const tfjsUrls = dedupe([
-    ...normalizeUrls(tfjsUrl, 'tfjsUrl'),
-    ...(useCdnFallback ? CDN_BUILDERS.tfjs(versions.tfjs) : [])
-  ]);
+	const upscalerUrls = dedupe([
+		...normalizeUrls(upscalerUrl, "upscalerUrl"),
+		...(useCdnFallback ? CDN_BUILDERS.upscaler(versions.upscaler) : []),
+	]);
+	const tfjsUrls = dedupe([
+		...normalizeUrls(tfjsUrl, "tfjsUrl"),
+		...(useCdnFallback ? CDN_BUILDERS.tfjs(versions.tfjs) : []),
+	]);
 
-  if (upscalerUrls.length === 0) {
-    throw new OrchestratorError('INVALID_PARAMS',
-      'No source for UpscalerJS: provide upscalerUrl or enable useCdnFallback');
-  }
+	if (upscalerUrls.length === 0) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"No source for UpscalerJS: provide upscalerUrl or enable useCdnFallback",
+		);
+	}
 
-  // 1. TensorFlow.js (dependency of the UMD build)
-  let tfSource = 'preloaded';
-  let tfAttempts = [];
-  if (!resolveTf()) {
-    if (tfjsUrls.length === 0) {
-      throw new OrchestratorError('INVALID_PARAMS',
-        'TensorFlow.js missing: provide tfjsUrl or enable useCdnFallback');
-    }
-    const tf = await loadFirstAvailable(tfjsUrls, resolveTf, 'TensorFlow.js');
-    tfSource = tf.url;
-    tfAttempts = tf.attempts;
-  }
+	// 1. TensorFlow.js (dependency of the UMD build)
+	let tfSource = "preloaded";
+	let tfAttempts = [];
+	if (!resolveTf()) {
+		if (tfjsUrls.length === 0) {
+			throw new OrchestratorError(
+				"INVALID_PARAMS",
+				"TensorFlow.js missing: provide tfjsUrl or enable useCdnFallback",
+			);
+		}
+		const tf = await loadFirstAvailable(tfjsUrls, resolveTf, "TensorFlow.js");
+		tfSource = tf.url;
+		tfAttempts = tf.attempts;
+	}
 
-  // 2. UpscalerJS
-  const up = await loadFirstAvailable(upscalerUrls, resolveUpscaler, 'UpscalerJS');
+	// 2. UpscalerJS
+	const up = await loadFirstAvailable(
+		upscalerUrls,
+		resolveUpscaler,
+		"UpscalerJS",
+	);
 
-  state.UpscalerCtor = up.value;
-  state.sources = { tfjs: tfSource, upscaler: up.url };
-  state.ready = true;
+	state.UpscalerCtor = up.value;
+	state.sources = { tfjs: tfSource, upscaler: up.url };
+	state.ready = true;
 
-  return {
-    sources: state.sources,
-    requestedVersions: useCdnFallback ? versions : null,
-    availableModels: Object.keys(MODEL_REGISTRY),
-    tfVersion: self.tf && self.tf.version ? self.tf.version.tfjs || null : null,
-    // attempts that failed before the successful one (shows whether the fallback kicked in)
-    failedAttempts: [...tfAttempts, ...up.attempts]
-  };
+	return {
+		sources: state.sources,
+		requestedVersions: useCdnFallback ? versions : null,
+		availableModels: Object.keys(MODEL_REGISTRY),
+		tfVersion: self.tf?.version ? self.tf.version.tfjs || null : null,
+		// attempts that failed before the successful one (shows whether the fallback kicked in)
+		failedAttempts: [...tfAttempts, ...up.attempts],
+	};
 }
 
 async function handleSetup(params, requestId) {
-  if (state.ready) {
-    reply('setup', requestId, {
-      status: 'success', alreadyLoaded: true, sources: state.sources,
-      availableModels: Object.keys(MODEL_REGISTRY),
-      loadedModels: [...state.models.keys()]
-    });
-    return;
-  }
-  if (!state.setupPromise) {
-    state.setupPromise = doSetup(params).finally(() => { state.setupPromise = null; });
-  }
-  const result = await state.setupPromise;
-  reply('setup', requestId, { status: 'success', alreadyLoaded: false, ...result });
+	if (state.ready) {
+		reply("setup", requestId, {
+			status: "success",
+			alreadyLoaded: true,
+			sources: state.sources,
+			availableModels: Object.keys(MODEL_REGISTRY),
+			loadedModels: [...state.models.keys()],
+		});
+		return;
+	}
+	if (!state.setupPromise) {
+		state.setupPromise = doSetup(params).finally(() => {
+			state.setupPromise = null;
+		});
+	}
+	const result = await state.setupPromise;
+	reply("setup", requestId, {
+		status: "success",
+		alreadyLoaded: false,
+		...result,
+	});
 }
 
 // ─── Render: validation ─────────────────────────────────────────────────────
 
-function isPositiveInt(n) { return Number.isInteger(n) && n > 0; }
-function isNonNegativeInt(n) { return Number.isInteger(n) && n >= 0; }
+function isPositiveInt(n) {
+	return Number.isInteger(n) && n > 0;
+}
+function isNonNegativeInt(n) {
+	return Number.isInteger(n) && n >= 0;
+}
 
 /** Validates a single operation and fills in the defaults. */
 function normalizeOperation(raw, index) {
-  const fail = (message) => { throw new OrchestratorError('INVALID_PARAMS', message, { index }); };
+	const fail = (message) => {
+		throw new OrchestratorError("INVALID_PARAMS", message, { index });
+	};
 
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    fail(`operations[${index}] must be an object`);
-  }
-  const op = { ...DEFAULT_OPERATION, ...raw };
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		fail(`operations[${index}] must be an object`);
+	}
+	const op = { ...DEFAULT_OPERATION, ...raw };
 
-  // Model: registered name or { urls, global }
-  let modelSpec;
-  if (typeof op.model === 'string') {
-    const name = resolveModelName(op.model);
-    const entry = name && MODEL_REGISTRY[name];
-    if (!entry) fail(`operations[${index}].model: model "${op.model}" is not registered`);
-    const version = normalizeVersion(op.modelVersion, `operations[${index}].modelVersion`, entry.version);
-    modelSpec = {
-      key: `${name}@${version}`,
-      label: name,
-      urls: [
-        `https://cdn.jsdelivr.net/npm/${entry.pkg}@${version}/${entry.file}`,
-        `https://unpkg.com/${entry.pkg}@${version}/${entry.file}`
-      ],
-      globals: entry.globals
-    };
-  } else if (op.model && typeof op.model === 'object' && !Array.isArray(op.model)) {
-    const { urls, global } = op.model;
-    if (typeof global !== 'string' || !/^[A-Za-z_$][\w$]*$/.test(global)) {
-      fail(`operations[${index}].model.global must be a valid JS identifier`);
-    }
-    const list = normalizeUrls(urls, `operations[${index}].model.urls`);
-    if (list.length === 0) fail(`operations[${index}].model.urls is required`);
-    modelSpec = { key: `custom:${global}:${list.join('|')}`, label: global, urls: list, globals: [global] };
-  } else {
-    fail(`operations[${index}].model must be a string or { urls, global }`);
-  }
+	// Model: registered name or { urls, global }
+	let modelSpec;
+	if (typeof op.model === "string") {
+		const name = resolveModelName(op.model);
+		const entry = name && MODEL_REGISTRY[name];
+		if (!entry)
+			fail(`operations[${index}].model: model "${op.model}" is not registered`);
+		const version = normalizeVersion(
+			op.modelVersion,
+			`operations[${index}].modelVersion`,
+			entry.version,
+		);
+		modelSpec = {
+			key: `${name}@${version}`,
+			label: name,
+			urls: [
+				`https://cdn.jsdelivr.net/npm/${entry.pkg}@${version}/${entry.file}`,
+				`https://unpkg.com/${entry.pkg}@${version}/${entry.file}`,
+			],
+			globals: entry.globals,
+		};
+	} else if (
+		op.model &&
+		typeof op.model === "object" &&
+		!Array.isArray(op.model)
+	) {
+		const { urls, global } = op.model;
+		if (typeof global !== "string" || !/^[A-Za-z_$][\w$]*$/.test(global)) {
+			fail(`operations[${index}].model.global must be a valid JS identifier`);
+		}
+		const list = normalizeUrls(urls, `operations[${index}].model.urls`);
+		if (list.length === 0) fail(`operations[${index}].model.urls is required`);
+		modelSpec = {
+			key: `custom:${global}:${list.join("|")}`,
+			label: global,
+			urls: list,
+			globals: [global],
+		};
+	} else {
+		fail(`operations[${index}].model must be a string or { urls, global }`);
+	}
 
-  if (op.patchSize !== null && !isPositiveInt(op.patchSize)) {
-    fail(`operations[${index}].patchSize must be an integer > 0 or null`);
-  }
-  if (!isNonNegativeInt(op.padding)) {
-    fail(`operations[${index}].padding must be an integer >= 0`);
-  }
-  if (op.patchSize !== null && op.padding * 2 >= op.patchSize) {
-    fail(`operations[${index}].padding (${op.padding}) must be less than patchSize/2 (${op.patchSize / 2})`);
-  }
+	if (op.patchSize !== null && !isPositiveInt(op.patchSize)) {
+		fail(`operations[${index}].patchSize must be an integer > 0 or null`);
+	}
+	if (!isNonNegativeInt(op.padding)) {
+		fail(`operations[${index}].padding must be an integer >= 0`);
+	}
+	if (op.patchSize !== null && op.padding * 2 >= op.patchSize) {
+		fail(
+			`operations[${index}].padding (${op.padding}) must be less than patchSize/2 (${op.patchSize / 2})`,
+		);
+	}
 
-  return { index, model: modelSpec, patchSize: op.patchSize, padding: op.padding };
+	return {
+		index,
+		model: modelSpec,
+		patchSize: op.patchSize,
+		padding: op.padding,
+	};
 }
 
 function normalizeRenderParams(params) {
-  const { image, operations, outputFormat = 'dataURL', outputType = 'image/png', outputQuality, reportProgress = false } = params;
+	const {
+		image,
+		operations,
+		outputFormat = "dataURL",
+		outputType = "image/png",
+		outputQuality,
+		reportProgress = false,
+	} = params;
 
-  if (image === undefined || image === null) {
-    throw new OrchestratorError('INVALID_PARAMS', 'Parameter "image" is required');
-  }
-  if (!Array.isArray(operations) || operations.length === 0) {
-    throw new OrchestratorError('INVALID_PARAMS', 'Parameter "operations" is required: non-empty array');
-  }
-  if (!OUTPUT_FORMATS.includes(outputFormat)) {
-    throw new OrchestratorError('INVALID_PARAMS', 'Invalid outputFormat', { allowed: OUTPUT_FORMATS });
-  }
-  if (typeof outputType !== 'string' || !/^image\/[\w.+-]+$/.test(outputType)) {
-    throw new OrchestratorError('INVALID_PARAMS', 'outputType must be an image/* MIME type');
-  }
-  if (outputQuality !== undefined && (typeof outputQuality !== 'number' || outputQuality < 0 || outputQuality > 1)) {
-    throw new OrchestratorError('INVALID_PARAMS', 'outputQuality must be a number between 0 and 1');
-  }
-  if (typeof reportProgress !== 'boolean') {
-    throw new OrchestratorError('INVALID_PARAMS', 'reportProgress must be a boolean');
-  }
+	if (image === undefined || image === null) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			'Parameter "image" is required',
+		);
+	}
+	if (!Array.isArray(operations) || operations.length === 0) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			'Parameter "operations" is required: non-empty array',
+		);
+	}
+	if (!OUTPUT_FORMATS.includes(outputFormat)) {
+		throw new OrchestratorError("INVALID_PARAMS", "Invalid outputFormat", {
+			allowed: OUTPUT_FORMATS,
+		});
+	}
+	if (typeof outputType !== "string" || !/^image\/[\w.+-]+$/.test(outputType)) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"outputType must be an image/* MIME type",
+		);
+	}
+	if (
+		outputQuality !== undefined &&
+		(typeof outputQuality !== "number" ||
+			outputQuality < 0 ||
+			outputQuality > 1)
+	) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"outputQuality must be a number between 0 and 1",
+		);
+	}
+	if (typeof reportProgress !== "boolean") {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"reportProgress must be a boolean",
+		);
+	}
 
-  return {
-    image,
-    operations: operations.map(normalizeOperation),
-    outputFormat, outputType, outputQuality, reportProgress
-  };
+	return {
+		image,
+		operations: operations.map(normalizeOperation),
+		outputFormat,
+		outputType,
+		outputQuality,
+		reportProgress,
+	};
 }
 
 // ─── Render: image input/output ─────────────────────────────────────────────
 
 function assertImageEnv() {
-  const missing = ['OffscreenCanvas', 'createImageBitmap', 'ImageData']
-    .filter((name) => typeof self[name] === 'undefined');
-  if (missing.length) {
-    throw new OrchestratorError('UNSUPPORTED_ENV', `APIs unavailable in the worker: ${missing.join(', ')}`);
-  }
+	const missing = ["OffscreenCanvas", "createImageBitmap", "ImageData"].filter(
+		(name) => typeof self[name] === "undefined",
+	);
+	if (missing.length) {
+		throw new OrchestratorError(
+			"UNSUPPORTED_ENV",
+			`APIs unavailable in the worker: ${missing.join(", ")}`,
+		);
+	}
 }
 
 /** Converts the serialized input into ImageData. */
 async function toImageData(image) {
-  if (image instanceof ImageData) return image;
+	if (image instanceof ImageData) return image;
 
-  let bitmap;
-  try {
-    if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) {
-      bitmap = image;
-    } else if (image instanceof Blob) {
-      bitmap = await createImageBitmap(image);
-    } else if (typeof image === 'string') {
-      const url = new URL(image, self.location.href).href;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-      bitmap = await createImageBitmap(await res.blob());
-    } else {
-      throw new OrchestratorError('INVALID_PARAMS',
-        'image must be an ImageBitmap, ImageData, Blob or string (URL/data URL)');
-    }
-  } catch (err) {
-    if (err instanceof OrchestratorError) throw err;
-    throw new OrchestratorError('IMAGE_DECODE_FAILED',
-      `Unable to obtain the image: ${err.message}`);
-  }
+	let bitmap;
+	try {
+		if (typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap) {
+			bitmap = image;
+		} else if (image instanceof Blob) {
+			bitmap = await createImageBitmap(image);
+		} else if (typeof image === "string") {
+			const url = new URL(image, self.location.href).href;
+			const res = await fetch(url);
+			if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+			bitmap = await createImageBitmap(await res.blob());
+		} else {
+			throw new OrchestratorError(
+				"INVALID_PARAMS",
+				"image must be an ImageBitmap, ImageData, Blob or string (URL/data URL)",
+			);
+		}
+	} catch (err) {
+		if (err instanceof OrchestratorError) throw err;
+		throw new OrchestratorError(
+			"IMAGE_DECODE_FAILED",
+			`Unable to obtain the image: ${err.message}`,
+		);
+	}
 
-  try {
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(bitmap, 0, 0);
-    return ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-  } finally {
-    if (typeof bitmap.close === 'function') bitmap.close(); // frees memory (even if transferred)
-  }
+	try {
+		const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+		const ctx = canvas.getContext("2d");
+		ctx.drawImage(bitmap, 0, 0);
+		return ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+	} finally {
+		if (typeof bitmap.close === "function") bitmap.close(); // frees memory (even if transferred)
+	}
 }
 
 /** Tensor3D/4D [h, w, 3] with values 0..255 -> image Blob. */
 async function tensorToBlob(tensor, mimeType, quality) {
-  const tf = self.tf;
-  const rgb = tf.tidy(() => {
-    const t3 = tensor.rank === 4 ? tensor.squeeze([0]) : tensor;
-    return t3.clipByValue(0, 255).round().cast('int32');
-  });
-  try {
-    const [height, width] = rgb.shape;
-    const rgba = await tf.browser.toPixels(rgb); // Uint8ClampedArray RGBA
-    const canvas = new OffscreenCanvas(width, height);
-    canvas.getContext('2d').putImageData(new ImageData(rgba, width, height), 0, 0);
-    const blob = await canvas.convertToBlob(
-      quality === undefined ? { type: mimeType } : { type: mimeType, quality });
-    return { blob, width, height };
-  } finally {
-    rgb.dispose();
-  }
+	const tf = self.tf;
+	const rgb = tf.tidy(() => {
+		const t3 = tensor.rank === 4 ? tensor.squeeze([0]) : tensor;
+		return t3.clipByValue(0, 255).round().cast("int32");
+	});
+	try {
+		const [height, width] = rgb.shape;
+		const rgba = await tf.browser.toPixels(rgb); // Uint8ClampedArray RGBA
+		const canvas = new OffscreenCanvas(width, height);
+		canvas
+			.getContext("2d")
+			.putImageData(new ImageData(rgba, width, height), 0, 0);
+		const blob = await canvas.convertToBlob(
+			quality === undefined ? { type: mimeType } : { type: mimeType, quality },
+		);
+		return { blob, width, height };
+	} finally {
+		rgb.dispose();
+	}
 }
 
 function blobToDataURL(blob) {
-  if (typeof FileReaderSync !== 'undefined') {
-    return Promise.resolve(new FileReaderSync().readAsDataURL(blob));
-  }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
+	if (typeof FileReaderSync !== "undefined") {
+		return Promise.resolve(new FileReaderSync().readAsDataURL(blob));
+	}
+	return new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => resolve(reader.result);
+		reader.onerror = () => reject(reader.error);
+		reader.readAsDataURL(blob);
+	});
 }
 
 // ─── Render: models ─────────────────────────────────────────────────────────
 
 async function getUpscaler(modelSpec) {
-  const cached = state.upscalers.get(modelSpec.key);
-  if (cached) return cached;
+	const cached = state.upscalers.get(modelSpec.key);
+	if (cached) return cached;
 
-  let definition;
-  try {
-    const loaded = await loadFirstAvailable(modelSpec.urls, () => {
-      for (const name of modelSpec.globals) {
-        const g = self[name];
-        if (g && typeof g === 'object') return g.default && typeof g.default === 'object' ? g.default : g;
-      }
-      return null;
-    }, `model ${modelSpec.label}`);
-    definition = loaded.value;
-    state.models.set(modelSpec.key, { definition, url: loaded.url });
-  } catch (err) {
-    if (err instanceof OrchestratorError && err.code === 'IMPORT_FAILED') {
-      throw new OrchestratorError('MODEL_LOAD_FAILED', err.message, { model: modelSpec.label, ...err.details });
-    }
-    throw err;
-  }
+	let definition;
+	try {
+		const loaded = await loadFirstAvailable(
+			modelSpec.urls,
+			() => {
+				for (const name of modelSpec.globals) {
+					const g = self[name];
+					if (g && typeof g === "object")
+						return g.default && typeof g.default === "object" ? g.default : g;
+				}
+				return null;
+			},
+			`model ${modelSpec.label}`,
+		);
+		definition = loaded.value;
+		state.models.set(modelSpec.key, { definition, url: loaded.url });
+	} catch (err) {
+		if (err instanceof OrchestratorError && err.code === "IMPORT_FAILED") {
+			throw new OrchestratorError("MODEL_LOAD_FAILED", err.message, {
+				model: modelSpec.label,
+				...err.details,
+			});
+		}
+		throw err;
+	}
 
-  const upscaler = new state.UpscalerCtor({ model: definition });
-  state.upscalers.set(modelSpec.key, upscaler);
-  return upscaler;
+	const upscaler = new state.UpscalerCtor({ model: definition });
+	state.upscalers.set(modelSpec.key, upscaler);
+	return upscaler;
 }
 
 // ─── Render: execution ──────────────────────────────────────────────────────
 
 async function doRender(opts, requestId) {
-  const tf = self.tf;
+	const tf = self.tf;
 
-  const t0 = performance.now();
-  const imageData = await toImageData(opts.image);
+	const t0 = performance.now();
+	const imageData = await toImageData(opts.image);
 
-  // Preload all models before starting: network errors surface immediately
-  const upscalers = [];
-  for (const op of opts.operations) upscalers.push(await getUpscaler(op.model));
+	// Preload all models before starting: network errors surface immediately
+	const upscalers = [];
+	for (const op of opts.operations) upscalers.push(await getUpscaler(op.model));
 
-  let current = tf.browser.fromPixels(imageData, 3); // int32 [h, w, 3], 0..255
-  const steps = [];
+	let current = tf.browser.fromPixels(imageData, 3); // int32 [h, w, 3], 0..255
+	const steps = [];
 
-  try {
-    for (let i = 0; i < opts.operations.length; i++) {
-      const op = opts.operations[i];
-      const upscaler = upscalers[i];
-      const inputSize = { width: current.shape[1], height: current.shape[0] };
-      const ts = performance.now();
+	try {
+		for (let i = 0; i < opts.operations.length; i++) {
+			const op = opts.operations[i];
+			const upscaler = upscalers[i];
+			const inputSize = { width: current.shape[1], height: current.shape[0] };
+			const ts = performance.now();
 
-      const execOptions = { output: 'tensor' };
-      if (op.patchSize !== null) {
-        execOptions.patchSize = op.patchSize;
-        execOptions.padding = op.padding;
-        if (opts.reportProgress) {
-          execOptions.progress = (rate) => {
-            reply('render', requestId, {
-              status: 'progress', step: i, totalSteps: opts.operations.length,
-              model: op.model.label, progress: rate
-            });
-          };
-        }
-      }
+			const execOptions = { output: "tensor" };
+			if (op.patchSize !== null) {
+				execOptions.patchSize = op.patchSize;
+				execOptions.padding = op.padding;
+				if (opts.reportProgress) {
+					execOptions.progress = (rate) => {
+						reply("render", requestId, {
+							status: "progress",
+							step: i,
+							totalSteps: opts.operations.length,
+							model: op.model.label,
+							progress: rate,
+						});
+					};
+				}
+			}
 
-      let next;
-      try {
-        const run = typeof upscaler.execute === 'function' ? upscaler.execute : upscaler.upscale;
-        next = await run.call(upscaler, current, execOptions);
-      } catch (err) {
-        throw new OrchestratorError('RENDER_FAILED',
-          `Operation ${i} (${op.model.label}) failed: ${err && err.message ? err.message : err}`,
-          { step: i, model: op.model.label });
-      }
-      if (!next || typeof next.dispose !== 'function') {
-        throw new OrchestratorError('RENDER_FAILED',
-          `Operation ${i} (${op.model.label}) did not return a tensor`,
-          { step: i, model: op.model.label });
-      }
+			let next;
+			try {
+				const run =
+					typeof upscaler.execute === "function"
+						? upscaler.execute
+						: upscaler.upscale;
+				next = await run.call(upscaler, current, execOptions);
+			} catch (err) {
+				throw new OrchestratorError(
+					"RENDER_FAILED",
+					`Operation ${i} (${op.model.label}) failed: ${err?.message ? err.message : err}`,
+					{ step: i, model: op.model.label },
+				);
+			}
+			if (!next || typeof next.dispose !== "function") {
+				throw new OrchestratorError(
+					"RENDER_FAILED",
+					`Operation ${i} (${op.model.label}) did not return a tensor`,
+					{ step: i, model: op.model.label },
+				);
+			}
 
-      current.dispose();
-      current = next;
-      steps.push({
-        index: i, model: op.model.label, inputSize,
-        outputSize: { width: current.shape[current.rank - 2], height: current.shape[current.rank - 3] },
-        ms: Math.round(performance.now() - ts)
-      });
-    }
+			current.dispose();
+			current = next;
+			steps.push({
+				index: i,
+				model: op.model.label,
+				inputSize,
+				outputSize: {
+					width: current.shape[current.rank - 2],
+					height: current.shape[current.rank - 3],
+				},
+				ms: Math.round(performance.now() - ts),
+			});
+		}
 
-    let encoded;
-    try {
-      encoded = await tensorToBlob(current, opts.outputType, opts.outputQuality);
-    } catch (err) {
-      throw new OrchestratorError('OUTPUT_ENCODE_FAILED', `Image encoding failed: ${err.message}`);
-    }
+		let encoded;
+		try {
+			encoded = await tensorToBlob(
+				current,
+				opts.outputType,
+				opts.outputQuality,
+			);
+		} catch (err) {
+			throw new OrchestratorError(
+				"OUTPUT_ENCODE_FAILED",
+				`Image encoding failed: ${err.message}`,
+			);
+		}
 
-    const image = opts.outputFormat === 'blob' ? encoded.blob : await blobToDataURL(encoded.blob);
-    reply('render', requestId, {
-      status: 'success',
-      image,
-      width: encoded.width,
-      height: encoded.height,
-      mimeType: encoded.blob.type,
-      steps,
-      totalMs: Math.round(performance.now() - t0)
-    });
-  } finally {
-    if (current && !current.isDisposed) current.dispose();
-  }
+		const image =
+			opts.outputFormat === "blob"
+				? encoded.blob
+				: await blobToDataURL(encoded.blob);
+		reply("render", requestId, {
+			status: "success",
+			image,
+			width: encoded.width,
+			height: encoded.height,
+			mimeType: encoded.blob.type,
+			steps,
+			totalMs: Math.round(performance.now() - t0),
+		});
+	} finally {
+		if (current && !current.isDisposed) current.dispose();
+	}
 }
 
 async function handleRender(params, requestId) {
-  if (!state.ready) {
-    throw new OrchestratorError('NOT_READY', 'Run a successful "setup" action first');
-  }
-  // Validate immediately, before entering the queue
-  const opts = normalizeRenderParams(params);
-  assertImageEnv();
-  // Queue: one render at a time; a failed render does not block the next ones
-  const job = state.renderQueue.then(() => doRender(opts, requestId));
-  state.renderQueue = job.catch(() => {});
-  await job;
+	if (!state.ready) {
+		throw new OrchestratorError(
+			"NOT_READY",
+			'Run a successful "setup" action first',
+		);
+	}
+	// Validate immediately, before entering the queue
+	const opts = normalizeRenderParams(params);
+	assertImageEnv();
+	// Queue: one render at a time; a failed render does not block the next ones
+	const job = state.renderQueue.then(() => doRender(opts, requestId));
+	state.renderQueue = job.catch(() => {});
+	await job;
 }
 
 const HANDLERS = Object.freeze({ setup: handleSetup, render: handleRender });
 
 // ─── Dispatcher ─────────────────────────────────────────────────────────────
 
-self.addEventListener('message', async (event) => {
-  const msg = event.data;
-  const requestId = msg && typeof msg === 'object' ? msg.requestId : undefined;
-  const action = msg && typeof msg === 'object' ? msg.action : undefined;
+self.addEventListener("message", async (event) => {
+	const msg = event.data;
+	const requestId = msg && typeof msg === "object" ? msg.requestId : undefined;
+	const action = msg && typeof msg === "object" ? msg.action : undefined;
 
-  try {
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
-      throw new OrchestratorError('INVALID_MESSAGE', 'The message must be an object');
-    }
-    if (action === undefined || action === null || action === '') {
-      throw new OrchestratorError('MISSING_ACTION', 'Missing "action" property');
-    }
-    if (typeof action !== 'string' || !ALLOWED_ACTIONS.includes(action)) {
-      throw new OrchestratorError('INVALID_ACTION',
-        `action "${String(action)}" is not allowed`, { allowed: ALLOWED_ACTIONS });
-    }
-    await HANDLERS[action](msg, requestId);
-  } catch (err) {
-    replyError(typeof action === 'string' ? action : null, requestId, err);
-  }
+	try {
+		if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+			throw new OrchestratorError(
+				"INVALID_MESSAGE",
+				"The message must be an object",
+			);
+		}
+		if (action === undefined || action === null || action === "") {
+			throw new OrchestratorError(
+				"MISSING_ACTION",
+				'Missing "action" property',
+			);
+		}
+		if (typeof action !== "string" || !ALLOWED_ACTIONS.includes(action)) {
+			throw new OrchestratorError(
+				"INVALID_ACTION",
+				`action "${String(action)}" is not allowed`,
+				{ allowed: ALLOWED_ACTIONS },
+			);
+		}
+		await HANDLERS[action](msg, requestId);
+	} catch (err) {
+		replyError(typeof action === "string" ? action : null, requestId, err);
+	}
 });
 
 // Uncaught errors: reported to the main thread instead of staying silent
-self.addEventListener('unhandledrejection', (event) => {
-  replyError(null, undefined, event.reason || new Error('unhandled rejection'));
+self.addEventListener("unhandledrejection", (event) => {
+	replyError(null, undefined, event.reason || new Error("unhandled rejection"));
 });
