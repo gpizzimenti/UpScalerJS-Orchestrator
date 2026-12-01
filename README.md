@@ -1,4 +1,4 @@
-# UpScalerJS-Orchestrator
+# UpscalerJS-Orchestrator
 
 
 A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread: it loads the library (and TensorFlow.js) from local paths or CDNs, applies a **sequence of operations** to an image (upscaling, deblurring, denoising, …) and returns the result ready for `img.src`.
