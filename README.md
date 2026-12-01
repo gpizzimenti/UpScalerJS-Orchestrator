@@ -6,6 +6,7 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
 - Cascading fallback loading: given paths → jsDelivr → unpkg
 - 25 models (all those at [upscalerjs.com/models](https://upscalerjs.com/models)), downloaded **only when used** and then cached
 - Chained operations with no intermediate conversions (tensor → tensor)
+- `render` can be sent right away: if needed, the setup runs transparently first
 - Renders serialized in a queue, optional progress messages
 - Structured errors with code and diagnosis (network/CORS, HTTP, script)
 
@@ -43,8 +44,8 @@ Every message sent with `postMessage` is an object with an `action` property.
 
 | action   | Description | Prerequisites |
 |----------|-------------|---------------|
-| `setup`  | Loads TensorFlow.js and UpscalerJS. Idempotent: calls after a successful setup answer with `alreadyLoaded: true`. | — |
-| `render` | Applies the `operations` to the image in order and returns the result. | successful `setup` |
+| `setup`  | Loads TensorFlow.js and UpscalerJS. Idempotent: calls after a successful setup answer with `alreadyLoaded: true`. Optional: useful to preload the libraries (e.g. at page load) so the first render is faster. | — |
+| `render` | Applies the `operations` to the image in order and returns the result. If the setup has not been done yet, it runs it first (see [Render without setup](#render-without-setup)). | — |
 
 Any other `action` value returns `INVALID_ACTION`; a message without `action` returns `MISSING_ACTION`.
 
@@ -83,7 +84,8 @@ Versions apply **only** to CDN URLs, not to local paths. The defaults are aligne
 | `outputFormat` | `string` | | `'dataURL'` | `'dataURL'` (assignable to `img.src`) \| `'blob'` |
 | `outputType` | `string` | | `'image/png'` | Any `image/*` MIME type supported by `OffscreenCanvas.convertToBlob` (`image/png`, `image/jpeg`, `image/webp`) |
 | `outputQuality` | `number` | | — | `0`…`1`, only for `image/jpeg` and `image/webp` |
-| `reportProgress` | `boolean` | | `false` | Sends intermediate messages with `status: 'progress'` (only for operations with `patchSize`) |
+| `reportProgress` | `boolean` | | `false` | Sends intermediate messages with `status: 'progress'` and `phase: 'render'` (only for operations with `patchSize`) |
+| `setup` | `object` | | `{}` | Same parameters as the [`setup` action](#setup--parameters). Used only if the setup has not been done yet, ignored otherwise. Validated before any download. |
 
 #### `operation` object
 
@@ -104,13 +106,32 @@ Omitted properties take their default, so `{}` is equivalent to `{ model: 'ESRGA
 | `width`, `height` | final size in pixels |
 | `mimeType` | actual MIME type of the produced image |
 | `steps` | `[{ index, model, inputSize: {width,height}, outputSize: {width,height}, ms }]` |
-| `totalMs` | total duration, including decoding and encoding |
+| `setupMs` | duration of the implicit setup; `0` if the setup was already done |
+| `totalMs` | total duration, including setup, decoding and encoding |
 
-**Progress message** (with `reportProgress: true`)
+**Progress messages**
+
+Every `progress` message has a `phase` property:
 
 ```js
-{ action: 'render', requestId, status: 'progress', step, totalSteps, model, progress /* 0..1 */ }
+// phase 'setup': only when this render triggered the setup; always sent, once, before the render starts
+{ action: 'render', requestId, status: 'progress', phase: 'setup',
+  alreadyLoaded: false, sources, requestedVersions, availableModels, tfVersion, failedAttempts, setupMs }
+
+// phase 'render': only with reportProgress: true
+{ action: 'render', requestId, status: 'progress', phase: 'render', step, totalSteps, model, progress /* 0..1 */ }
 ```
+
+#### Render without setup
+
+A `render` can be the first message sent to the worker:
+
+1. the render parameters are validated (an invalid request fails with `INVALID_PARAMS` without downloading anything);
+2. the setup runs with the parameters in `setup` (or the defaults);
+3. on success a `progress` message with `phase: 'setup'` is sent, with the same content as the `setup` action response, then the render continues;
+4. on failure the render ends with a final `error` message carrying the setup error code (e.g. `IMPORT_FAILED`) and `details.phase: 'setup'`; a later request retries the setup from scratch.
+
+Concurrent renders sent before the setup completes share a single setup: the libraries are downloaded once, and each render receives its own `phase: 'setup'` message.
 
 ## Models
 
@@ -142,15 +163,16 @@ A model's script is downloaded the first time an operation requests it and stays
 | `MISSING_ACTION` | — | `action` missing or empty |
 | `INVALID_ACTION` | — | `action` other than `setup`/`render` (`details.allowed`) |
 | `INVALID_PARAMS` | both | Missing or wrongly typed parameter, invalid URL or version (`details.index` for operations) |
-| `UNSUPPORTED_WORKER` | setup | Worker created as a module |
-| `IMPORT_FAILED` | setup | No source could be loaded (`details.attempts`) |
-| `NOT_READY` | render | `setup` not run or not successful |
+| `UNSUPPORTED_WORKER` | both | Worker created as a module |
+| `IMPORT_FAILED` | both | No source could be loaded (`details.attempts`) |
 | `UNSUPPORTED_ENV` | render | APIs missing in the worker (`OffscreenCanvas`, `createImageBitmap`, `ImageData`) |
 | `IMAGE_DECODE_FAILED` | render | Image could not be downloaded or decoded |
 | `MODEL_LOAD_FAILED` | render | Model UMD script not loaded (`details.model`, `details.attempts`) |
 | `RENDER_FAILED` | render | Error during an operation (`details.step`, `details.model`) |
 | `OUTPUT_ENCODE_FAILED` | render | Error while encoding the final image |
 | `UNEXPECTED_ERROR` | — | Unclassified error |
+
+Errors raised by the implicit setup of a `render` (`INVALID_PARAMS`, `UNSUPPORTED_WORKER`, `IMPORT_FAILED`, …) carry `details.phase: 'setup'`.
 
 ### Load diagnosis (`details.attempts[]`)
 
@@ -185,6 +207,27 @@ function send(message, transfer = [], onProgress) {
     worker.postMessage({ ...message, requestId }, transfer);
   });
 }
+```
+
+### Render without setup
+
+```js
+const worker = new Worker('/js/upscalerOrchestrator.ww.js');
+// ...helper as above...
+
+const result = await send(
+  {
+    action: 'render',
+    image: bitmap,
+    operations: [{ model: 'ESRGANSlim2x' }],
+    setup: { tfjsUrl: '/js/lib/tf.min.js', upscalerUrl: '/js/lib/upscaler.min.js' } // optional
+  },
+  [bitmap],
+  (msg) => {
+    if (msg.phase === 'setup') console.log('libraries loaded from', msg.sources);
+  }
+);
+console.log(`setup ${result.setupMs} ms, total ${result.totalMs} ms`);
 ```
 
 ### Setup from CDN (default)
@@ -265,8 +308,8 @@ input.addEventListener('change', async () => {
 const result = await send(
   { action: 'render', image: '/img/photo.jpg', operations: [{}, { model: 'MaximDenoising' }], reportProgress: true },
   [],
-  ({ step, totalSteps, progress }) => {
-    bar.value = (step + progress) / totalSteps;
+  ({ phase, step, totalSteps, progress }) => {
+    if (phase === 'render') bar.value = (step + progress) / totalSteps;
   }
 );
 ```
@@ -292,7 +335,7 @@ try {
   await send({ action: 'render', image: bitmap, operations: [{ model: 'ESRGANThick8x' }] }, [bitmap]);
 } catch (err) {
   switch (err.code) {
-    case 'NOT_READY':         /* run setup first */ break;
+    case 'IMPORT_FAILED':     console.warn('library not loaded', err.details.attempts); break;
     case 'MODEL_LOAD_FAILED': console.warn(err.details.attempts); break;
     case 'RENDER_FAILED':     console.error(`step ${err.details.step}`, err.message); break;
     default:                  console.error(err.code, err.message);

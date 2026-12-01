@@ -28,6 +28,9 @@
  * Setup also returns availableModels (accepted names) and, if already done, loadedModels.
  *
  * ── action = 'render' ───────────────────────────────────────────────────────
+ * A render can be sent right after creating the worker, without a prior 'setup':
+ * the setup runs transparently first (see `setup` below and the 'setup' phase message).
+ *
  * Params:
  *   image       (required) ImageBitmap (recommended, transferable) | ImageData
  *               | Blob/File | string (URL or data URL, downloaded with fetch: CORS needed if cross-origin)
@@ -44,12 +47,22 @@
  *   outputType     MIME type of the final image (default 'image/png')
  *   outputQuality  0..1 for image/jpeg and image/webp (optional)
  *   reportProgress boolean (default false): send intermediate messages with status 'progress'
+ *                  and phase 'render'
+ *   setup          object (optional): same params as action 'setup', used only if the
+ *                  setup has not been done yet; ignored otherwise
  *
  * Success response:
  *   { status: 'success', image: string | Blob, width, height, mimeType,
- *     steps: [{ index, model, inputSize, outputSize, ms }], totalMs }
- * Intermediate messages (only with reportProgress):
- *   { status: 'progress', step, totalSteps, model, progress: 0..1 }
+ *     steps: [{ index, model, inputSize, outputSize, ms }], setupMs, totalMs }
+ *   setupMs is 0 when the setup was already done; totalMs includes setupMs.
+ * Intermediate messages:
+ *   - only when the render triggered the setup, always sent, once:
+ *     { status: 'progress', phase: 'setup', alreadyLoaded: false, sources, requestedVersions,
+ *       availableModels, tfVersion, failedAttempts, setupMs }
+ *   - only with reportProgress:
+ *     { status: 'progress', phase: 'render', step, totalSteps, model, progress: 0..1 }
+ * If the implicit setup fails, the render ends with a final error message
+ * (code from the setup, e.g. IMPORT_FAILED) and details.phase = 'setup'.
  *
  * Render requests run one at a time (queue), so GPU memory usage does not overlap.
  *
@@ -61,7 +74,7 @@
  *   UNSUPPORTED_WORKER     worker created as a module (importScripts unavailable)
  *   UNSUPPORTED_ENV        APIs missing in the worker (OffscreenCanvas, createImageBitmap, ImageData)
  *   IMPORT_FAILED          no source could be loaded; details.attempts holds the diagnosis
- *   NOT_READY              render requested before a successful setup
+ *                          (details.phase = 'setup' when raised by an implicit setup)
  *   IMAGE_DECODE_FAILED    input image could not be downloaded/decoded
  *   MODEL_LOAD_FAILED      model UMD script not loaded (details.attempts)
  *   RENDER_FAILED          error during an operation (details.step, details.model)
@@ -456,6 +469,16 @@ async function doSetup(params) {
 	};
 }
 
+/** Runs the setup once: concurrent callers share the same promise. */
+function ensureSetup(params) {
+	if (!state.setupPromise) {
+		state.setupPromise = doSetup(params).finally(() => {
+			state.setupPromise = null;
+		});
+	}
+	return state.setupPromise;
+}
+
 async function handleSetup(params, requestId) {
 	if (state.ready) {
 		reply("setup", requestId, {
@@ -467,12 +490,7 @@ async function handleSetup(params, requestId) {
 		});
 		return;
 	}
-	if (!state.setupPromise) {
-		state.setupPromise = doSetup(params).finally(() => {
-			state.setupPromise = null;
-		});
-	}
-	const result = await state.setupPromise;
+	const result = await ensureSetup(params);
 	reply("setup", requestId, {
 		status: "success",
 		alreadyLoaded: false,
@@ -570,6 +588,7 @@ function normalizeRenderParams(params) {
 		outputType = "image/png",
 		outputQuality,
 		reportProgress = false,
+		setup = {},
 	} = params;
 
 	if (image === undefined || image === null) {
@@ -612,6 +631,12 @@ function normalizeRenderParams(params) {
 			"reportProgress must be a boolean",
 		);
 	}
+	if (setup === null || typeof setup !== "object" || Array.isArray(setup)) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"setup must be an object with the same params as action 'setup'",
+		);
+	}
 
 	return {
 		image,
@@ -620,6 +645,7 @@ function normalizeRenderParams(params) {
 		outputType,
 		outputQuality,
 		reportProgress,
+		setup,
 	};
 }
 
@@ -750,7 +776,7 @@ async function getUpscaler(modelSpec) {
 
 // ─── Render: execution ──────────────────────────────────────────────────────
 
-async function doRender(opts, requestId) {
+async function doRender(opts, requestId, setupMs) {
 	const tf = self.tf;
 
 	const t0 = performance.now();
@@ -778,6 +804,7 @@ async function doRender(opts, requestId) {
 					execOptions.progress = (rate) => {
 						reply("render", requestId, {
 							status: "progress",
+							phase: "render",
 							step: i,
 							totalSteps: opts.operations.length,
 							model: op.model.label,
@@ -848,25 +875,51 @@ async function doRender(opts, requestId) {
 			height: encoded.height,
 			mimeType: encoded.blob.type,
 			steps,
-			totalMs: Math.round(performance.now() - t0),
+			setupMs,
+			totalMs: Math.round(performance.now() - t0) + setupMs,
 		});
 	} finally {
 		if (current && !current.isDisposed) current.dispose();
 	}
 }
 
-async function handleRender(params, requestId) {
-	if (!state.ready) {
+/**
+ * Implicit setup for a render sent before any 'setup': waits for the shared setup,
+ * reports it as a 'setup' phase progress message and tags failures with phase 'setup'.
+ * @returns {Promise<number>} setup duration in ms
+ */
+async function setupForRender(setupParams, requestId) {
+	const ts = performance.now();
+	let result;
+	try {
+		result = await ensureSetup(setupParams);
+	} catch (err) {
+		const isKnown = err instanceof OrchestratorError;
 		throw new OrchestratorError(
-			"NOT_READY",
-			'Run a successful "setup" action first',
+			isKnown ? err.code : "UNEXPECTED_ERROR",
+			err?.message ? err.message : String(err),
+			{ ...(isKnown && err.details ? err.details : {}), phase: "setup" },
 		);
 	}
-	// Validate immediately, before entering the queue
+	const setupMs = Math.round(performance.now() - ts);
+	reply("render", requestId, {
+		status: "progress",
+		phase: "setup",
+		alreadyLoaded: false,
+		...result,
+		setupMs,
+	});
+	return setupMs;
+}
+
+async function handleRender(params, requestId) {
+	// Validate immediately, before any download and before entering the queue
 	const opts = normalizeRenderParams(params);
 	assertImageEnv();
+	// Setup on demand: done once, shared by concurrent renders
+	const setupMs = state.ready ? 0 : await setupForRender(opts.setup, requestId);
 	// Queue: one render at a time; a failed render does not block the next ones
-	const job = state.renderQueue.then(() => doRender(opts, requestId));
+	const job = state.renderQueue.then(() => doRender(opts, requestId, setupMs));
 	state.renderQueue = job.catch(() => {});
 	await job;
 }
