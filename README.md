@@ -295,7 +295,7 @@ await send({ action: 'setup', upscalerVersion: '1.0.0-beta.19', tfjsVersion: '4.
 ### Render: 2× upscaling and deblurring, result in an `<img>`
 
 
-Deblurring before upscaling is often faster and produces cleaner results. Upscaling a blurry image first causes the ESRGAN model to sharpen and hallucinate artifacts around the blur, which MAXIM then has to work harder to undo. Running MAXIM on the smaller original image also drastically reduces memory usage and inference time.
+<b>NOTE:</b> Deblurring before upscaling is often faster and produces cleaner results. Upscaling a blurry image first causes the ESRGAN model to sharpen and hallucinate artifacts around the blur, which MAXIM then has to work harder to undo. Running MAXIM on the smaller original image also drastically reduces memory usage and inference time.
 
 
 ```js
