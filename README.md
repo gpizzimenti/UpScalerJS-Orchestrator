@@ -132,6 +132,7 @@ Omitted properties take their default, so `{}` is equivalent to `{ model: 'ESRGA
 | `image` | data URL (`string`) or `Blob`, depending on `outputFormat` |
 | `width`, `height` | final size in pixels |
 | `mimeType` | actual MIME type of the produced image |
+| `bytes` | size in bytes of the encoded image (same as `Blob.size`). With `outputFormat: 'dataURL'` it is the size of the image file, not of the data URL string, which is about 4/3 larger because of the base64 encoding |
 | `steps` | `[{ index, model, inputSize: {width,height}, outputSize: {width,height}, ms }]` |
 | `setupMs` | duration of the implicit setup; `0` if the setup was already done |
 | `totalMs` | total duration, including setup, decoding and encoding |

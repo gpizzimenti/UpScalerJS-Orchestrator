@@ -52,7 +52,7 @@
  *                  setup has not been done yet; ignored otherwise
  *
  * Success response:
- *   { status: 'success', image: string | Blob, width, height, mimeType,
+ *   { status: 'success', image: string | Blob, width, height, mimeType, bytes,
  *     steps: [{ index, model, inputSize, outputSize, ms }], setupMs, totalMs }
  *   setupMs is 0 when the setup was already done; totalMs includes setupMs.
  * Intermediate messages:
@@ -874,6 +874,8 @@ async function doRender(opts, requestId, setupMs) {
 			width: encoded.width,
 			height: encoded.height,
 			mimeType: encoded.blob.type,
+			// size of the encoded image file; a data URL string is ~4/3 larger (base64)
+			bytes: encoded.blob.size,
 			steps,
 			setupMs,
 			totalMs: Math.round(performance.now() - t0) + setupMs,
