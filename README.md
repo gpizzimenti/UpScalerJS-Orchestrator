@@ -635,6 +635,8 @@ try {
 - **MAXIM**: unquantized models, heavier and slower than ESRGAN; not yet verified with `upscaler@1.0.0-beta.19`.
 - **`image` as a cross-origin URL**: the server must allow CORS, otherwise `IMAGE_DECODE_FAILED`.
 
-## Credits
+## Credits & Acknowledgments
+
+This project is built upon [UpscalerJS](https://upscalerjs.com/) ([official Github repo](https://github.com/thekevinscott/UpscalerJS)) and [TensorFlow.js](https://www.tensorflow.org/js) ([official Github repo](https://github.com/tensorflow/tfjs))...many thanks to [Kevin Scott](https://thekevinscott.com/), to all the [UpScaleJS contributors](https://github.com/thekevinscott/UpscalerJS/graphs/contributors) and to all [Tensor Flow People](https://github.com/orgs/tensorflow/people). 
 
 Code and documentation built with the assistance of [Claude](https://claude.ai) (Anthropic, Claude Opus 5.5, via the Claude app and Claude Code).
