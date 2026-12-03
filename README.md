@@ -84,11 +84,11 @@ Every message sent with `postMessage` is an object with an `action` property.
 
 ## Actions
 
-| action   | Description | Prerequisites |
-|----------|-------------|---------------|
-| `setup`  | Loads TensorFlow.js and UpscalerJS, applies the configuration (`log`, `stopWhenFails`, `autoConfig`, `maxOutputPixels`, `targetTileMs`) and preloads models (`preloadModels`). Can be sent more than once: the libraries are loaded only the first time (`alreadyLoaded: true` afterwards), while configuration and preloading are processed every time. Optional: useful to preload libraries and models (e.g. at page load) so the first render is faster. | — |
-| `render` | Applies the `operations` to the image in order and returns the result. If the setup has not been done yet, it runs it first (see [Render without setup](#render-without-setup)). | — |
-| `probe`  | Inspects the device (capabilities, optional per-model benchmark) and returns a report with recommendations, kept in cache. Runs the setup first if needed. See [`probe` — parameters](#probe--parameters). | — |
+| action   | Description |
+|----------|-------------|
+| `setup`  | Loads TensorFlow.js and UpscalerJS, applies the configuration (`log`, `stopWhenFails`, `autoConfig`, `maxOutputPixels`, `targetTileMs`) and preloads models (`preloadModels`). Can be sent more than once: the libraries are loaded only the first time (`alreadyLoaded: true` afterwards), while configuration and preloading are processed every time. Optional: useful to preload libraries and models (e.g. at page load) so the first render is faster. |
+| `render` | Applies the `operations` to the image in order and returns the result. If the setup has not been done yet, it runs it first (see [Render without setup](#render-without-setup)). |
+| `probe`  | Inspects the device (capabilities, optional per-model benchmark) and returns a report with recommendations, kept in cache. Runs the setup first if needed. See [`probe` — parameters](#probe--parameters). |
 
 Any other `action` value returns `INVALID_ACTION`; a message without `action` returns `MISSING_ACTION`.
 
