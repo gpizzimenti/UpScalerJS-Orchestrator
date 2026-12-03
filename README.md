@@ -7,7 +7,10 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
 - 25 models (all those at [upscalerjs.com/models](https://upscalerjs.com/models)), downloaded **only when used** and then cached
 - Chained operations with no intermediate conversions (tensor → tensor)
 - `render` can be sent right away: if needed, the setup runs transparently first
+- Optional model preloading (script and weights), shared with the renders that need them
 - Renders serialized in a queue, optional progress messages
+- Stop or continue when an operation fails; GPU out-of-memory and similar unrecoverable errors always stop
+- Optional console logging of every message, with images replaced by a short description
 - Structured errors with code and diagnosis (network/CORS, HTTP, script)
 
 ## Contents
@@ -16,10 +19,13 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
 - [Protocol](#protocol)
 - [Actions](#actions)
   - [`setup` — parameters](#setup--parameters)
+    - [Preloading and renders](#preloading-and-renders)
   - [`render` — parameters](#render--parameters)
     - [`operation` object](#operation-object)
     - [Render without setup](#render-without-setup)
 - [Models](#models)
+- [Failure handling](#failure-handling)
+- [Logging](#logging)
 - [Error codes](#error-codes)
   - [Load diagnosis (`details.attempts[]`)](#load-diagnosis-detailsattempts)
 - [Examples](#examples)
@@ -29,10 +35,13 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
   - [Setup with local copies and CDN as backup](#setup-with-local-copies-and-cdn-as-backup)
   - [Local-only setup, no CDN](#local-only-setup-no-cdn)
   - [Setup with specific versions](#setup-with-specific-versions)
+  - [Setup with model preloading](#setup-with-model-preloading)
+  - [Setup with logging](#setup-with-logging)
   - [Render: 2× upscaling and deblurring, result in an `<img>`](#render-2-upscaling-and-deblurring-result-in-an-img)
   - [Render from a user file, Blob output as WebP](#render-from-a-user-file-blob-output-as-webp)
   - [Render with a progress bar](#render-with-a-progress-bar)
   - [Custom UMD model](#custom-umd-model)
+  - [Continue when an operation fails](#continue-when-an-operation-fails)
   - [Error handling](#error-handling)
 - [Notes](#notes)
 - [Credits](#credits)
@@ -71,36 +80,51 @@ Every message sent with `postMessage` is an object with an `action` property.
 
 | action   | Description | Prerequisites |
 |----------|-------------|---------------|
-| `setup`  | Loads TensorFlow.js and UpscalerJS. Idempotent: calls after a successful setup answer with `alreadyLoaded: true`. Optional: useful to preload the libraries (e.g. at page load) so the first render is faster. | — |
+| `setup`  | Loads TensorFlow.js and UpscalerJS, applies the configuration (`log`, `stopWhenFails`) and preloads models (`preloadModels`). Can be sent more than once: the libraries are loaded only the first time (`alreadyLoaded: true` afterwards), while configuration and preloading are processed every time. Optional: useful to preload libraries and models (e.g. at page load) so the first render is faster. | — |
 | `render` | Applies the `operations` to the image in order and returns the result. If the setup has not been done yet, it runs it first (see [Render without setup](#render-without-setup)). | — |
 
 Any other `action` value returns `INVALID_ACTION`; a message without `action` returns `MISSING_ACTION`.
 
 ### `setup` — parameters
 
-All optional.
+All optional. They fall into three groups that behave differently when `setup` is sent more than once.
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `upscalerUrl` | `string \| string[]` | — | Path(s) of `upscaler.min.js` (UMD build). Tried in order, before the CDNs. Relative paths are resolved against the worker URL. |
-| `tfjsUrl` | `string \| string[]` | — | Path(s) of `tf.min.js`. Ignored if `tf` is already present in the worker. |
-| `useCdnFallback` | `boolean` | `true` | After the given paths, try jsDelivr and unpkg. With `false` only the given paths are used. |
-| `upscalerVersion` | `string` | `'1.0.0-beta.19'` | npm version, range or tag for the UpscalerJS CDN URLs (e.g. `'1.0.0-beta.19'`, `'^1.0.0-beta.19'`, `'latest'`). |
-| `tfjsVersion` | `string` | `'4.11.0'` | npm version, range or tag for the TensorFlow.js CDN URLs. |
+| Parameter | Group | Type | Default | Description |
+|-----------|-------|------|---------|-------------|
+| `upscalerUrl` | loading | `string \| string[]` | — | Path(s) of `upscaler.min.js` (UMD build). Tried in order, before the CDNs. Relative paths are resolved against the worker URL. |
+| `tfjsUrl` | loading | `string \| string[]` | — | Path(s) of `tf.min.js`. Ignored if `tf` is already present in the worker. |
+| `useCdnFallback` | loading | `boolean` | `true` | After the given paths, try jsDelivr and unpkg. With `false` only the given paths are used. |
+| `upscalerVersion` | loading | `string` | `'1.0.0-beta.19'` | npm version, range or tag for the UpscalerJS CDN URLs (e.g. `'1.0.0-beta.19'`, `'^1.0.0-beta.19'`, `'latest'`). |
+| `tfjsVersion` | loading | `string` | `'4.11.0'` | npm version, range or tag for the TensorFlow.js CDN URLs. |
+| `log` | configuration | `boolean` | `false` | Logs every received and sent message to the console (see [Logging](#logging)). |
+| `stopWhenFails` | configuration | `boolean` | `true` | `true`: a failed operation ends the render. `false`: the failed operation is skipped and the next one continues. Can be overridden per render. See [Failure handling](#failure-handling). |
+| `preloadModels` | preload | `(string \| object)[]` | — | Models to load and cache before answering: registered names, `{ model, modelVersion }` or custom `{ urls, global }`. Empty or `null`: models are loaded on demand by the renders that use them. |
 
-Versions apply **only** to CDN URLs, not to local paths. The defaults are aligned: `upscaler@1.0.0-beta.19` declares the peerDependency `@tensorflow/tfjs ~4.11.0`.
+- **Loading** parameters are used only by the first successful setup and ignored afterwards.
+- **Configuration** parameters are applied by every setup; an omitted parameter keeps its current value.
+- **`preloadModels`** is processed by every setup, so more models can be preloaded later.
+
+All parameters are validated before anything is downloaded. Versions apply **only** to CDN URLs, not to local paths. The defaults are aligned: `upscaler@1.0.0-beta.19` declares the peerDependency `@tensorflow/tfjs ~4.11.0`.
 
 **Success response**
 
 | Field | Description |
 |-------|-------------|
-| `alreadyLoaded` | `true` if setup had already completed |
+| `alreadyLoaded` | `true` if the libraries had already been loaded by a previous setup |
 | `sources` | `{ tfjs, upscaler }`: URLs actually loaded (`tfjs: 'preloaded'` if already present) |
-| `requestedVersions` | `{ upscaler, tfjs }` used for the CDNs (`null` with `useCdnFallback: false`) |
-| `tfVersion` | loaded TensorFlow.js version |
 | `availableModels` | model names usable in `render` |
-| `loadedModels` | models already cached (only with `alreadyLoaded: true`) |
-| `failedAttempts` | sources that failed before the successful one (shows whether the fallback kicked in) |
+| `config` | current configuration: `{ log, stopWhenFails }` |
+| `loadedModels` | models whose weights are loaded and cached (`name@version`) |
+| `preload` | only when `preloadModels` is given: `{ loaded: [names], failed: [{ model, error: { code, message, details } }] }` |
+| `requestedVersions` | `{ upscaler, tfjs }` used for the CDNs (`null` with `useCdnFallback: false`); only when the libraries are loaded now |
+| `tfVersion` | loaded TensorFlow.js version; only when the libraries are loaded now |
+| `failedAttempts` | sources that failed before the successful one (shows whether the fallback kicked in); only when the libraries are loaded now |
+
+A preload that fails for some models does **not** fail the setup: the failures are listed in `preload.failed` and those models are retried when a render needs them.
+
+#### Preloading and renders
+
+Preloading downloads the model script **and its weights**. A render waits for the libraries and only for the models it uses: if one of them is still being preloaded, the render waits for that same download instead of starting another one. Renders do not wait for preloads of models they do not use.
 
 ### `render` — parameters
 
@@ -112,7 +136,8 @@ Versions apply **only** to CDN URLs, not to local paths. The defaults are aligne
 | `outputType` | `string` | | `'image/png'` | Any `image/*` MIME type supported by `OffscreenCanvas.convertToBlob` (`image/png`, `image/jpeg`, `image/webp`) |
 | `outputQuality` | `number` | | — | `0`…`1`, only for `image/jpeg` and `image/webp` |
 | `reportProgress` | `boolean` | | `false` | Sends intermediate messages with `status: 'progress'` and `phase: 'render'` (only for operations with `patchSize`) |
-| `setup` | `object` | | `{}` | Same parameters as the [`setup` action](#setup--parameters). Used only if the setup has not been done yet, ignored otherwise. Validated before any download. |
+| `stopWhenFails` | `boolean` | | setup configuration (`true`) | Overrides `stopWhenFails` for this render only. See [Failure handling](#failure-handling). |
+| `setup` | `object` | | `{}` | Same parameters as the [`setup` action](#setup--parameters), including `log`, `stopWhenFails` and `preloadModels`. Used only if the setup has not been done yet, ignored otherwise. Validated before any download. |
 
 #### `operation` object
 
@@ -133,7 +158,9 @@ Omitted properties take their default, so `{}` is equivalent to `{ model: 'ESRGA
 | `width`, `height` | final size in pixels |
 | `mimeType` | actual MIME type of the produced image |
 | `bytes` | size in bytes of the encoded image (same as `Blob.size`). With `outputFormat: 'dataURL'` it is the size of the image file, not of the data URL string, which is about 4/3 larger because of the base64 encoding |
-| `steps` | `[{ index, model, inputSize: {width,height}, outputSize: {width,height}, ms }]` |
+| `steps` | `[{ index, model, status, inputSize: {width,height}, outputSize?: {width,height}, error?: {code,message}, ms }]`; `status` is `'done'` or `'failed'` (`error` only on failed steps) |
+| `failedSteps` | number of failed operations; can be > 0 only with `stopWhenFails: false` |
+| `partial` | `true` when `failedSteps > 0`: the image is the result of the operations that succeeded |
 | `setupMs` | duration of the implicit setup; `0` if the setup was already done |
 | `totalMs` | total duration, including setup, decoding and encoding |
 
@@ -143,8 +170,10 @@ Every `progress` message has a `phase` property:
 
 ```js
 // phase 'setup': only when this render triggered the setup; always sent, once, before the render starts
+// same content as the setup action response (including config, loadedModels and preload), plus setupMs
 { action: 'render', requestId, status: 'progress', phase: 'setup',
-  alreadyLoaded: false, sources, requestedVersions, availableModels, tfVersion, failedAttempts, setupMs }
+  alreadyLoaded: false, sources, availableModels, config, loadedModels, preload?,
+  requestedVersions, tfVersion, failedAttempts, setupMs }
 
 // phase 'render': only with reportProgress: true
 { action: 'render', requestId, status: 'progress', phase: 'render', step, totalSteps, model, progress /* 0..1 */ }
@@ -155,7 +184,7 @@ Every `progress` message has a `phase` property:
 A `render` can be the first message sent to the worker:
 
 1. the render parameters are validated (an invalid request fails with `INVALID_PARAMS` without downloading anything);
-2. the setup runs with the parameters in `setup` (or the defaults);
+2. the setup runs with the parameters in `setup` (or the defaults), including the configuration and any `preloadModels` (the render waits for that preload too);
 3. on success a `progress` message with `phase: 'setup'` is sent, with the same content as the `setup` action response, then the render continues;
 4. on failure the render ends with a final `error` message carrying the setup error code (e.g. `IMPORT_FAILED`) and `details.phase: 'setup'`; a later request retries the setup from scratch.
 
@@ -181,7 +210,51 @@ The name to use in `model` is the global name of the UMD build. It is also accep
 | Low light | `@upscalerjs/maxim-enhancement` | 0.1.0 | `MaximEnhancement` | 1× |
 | Retouching | `@upscalerjs/maxim-retouching` | 0.1.0 | `MaximRetouching` | 1× |
 
-A model's script is downloaded the first time an operation requests it and stays cached for later renders. The first render with a new model is therefore slower.
+A model's script and weights are downloaded the first time an operation requests it (or when it is preloaded with `preloadModels`) and stay cached for later renders. The first render with a model that was not preloaded is therefore slower.
+
+## Failure handling
+
+**When an operation fails** (its model cannot be loaded, or the model throws while processing):
+
+| `stopWhenFails` | Behavior |
+|-----------------|----------|
+| `true` (default) | The render ends with an error (`RENDER_FAILED`, or `MODEL_LOAD_FAILED` when a model cannot be loaded). The message says which operations were skipped; `details` holds `step`, `model`, `cause` (`'model_load'` or `'execution'`), `completedSteps`, `skippedSteps` and `steps`. Models are loaded before any processing, so a model that cannot be loaded stops the render before any work is done. |
+| `false` | The failed operation is skipped and the next one receives the last image produced (or the original). The render answers `success` with `partial: true`, `failedSteps` and the failed entries in `steps` (`status: 'failed'`, `error`). If **all** operations fail, the render ends with `RENDER_FAILED`. |
+
+**Unrecoverable errors always stop the render**, whatever the value of `stopWhenFails`. The error carries `details.unrecoverable: true`, a `details.reason` and a message that says so:
+
+| `reason` | Recognized from | `recreateWorker` |
+|----------|-----------------|:---:|
+| `gpu_out_of_memory` | `WebGL Error: OUT_OF_MEMORY`, "out of memory" / OOM errors (WebGL, WebGPU) | `false` |
+| `gpu_context_lost` | WebGL context lost (checked directly on the tfjs WebGL backend, or `CONTEXT_LOST_WEBGL` in the message) | `true` |
+| `gpu_limit_exceeded` | `Requested texture size … greater than WebGL maximum` | `false` |
+| `backend_error` | shader compilation failures, WebGL disabled or unsupported | `false` |
+| `out_of_memory` | `RangeError: Array buffer allocation failed` (main memory) | `false` |
+
+- After `gpu_out_of_memory` the worker keeps working: a later render with a smaller image or a lighter model can succeed.
+- After `gpu_context_lost` the worker cannot be used anymore: every later request answers `WORKER_UNUSABLE`. Terminate it and create a new one (see [Error handling](#error-handling)).
+- Detection is **heuristic**: TensorFlow.js does not type its errors, so the reason is inferred from the error message (texts of the tfjs 4.11 WebGL backend). A browser or GPU crash that kills the tab never reaches the worker and cannot be caught.
+
+## Logging
+
+With `log: true` (in `setup`, or in `render.setup` for an implicit setup) every message received (`← received`) and sent (`→ sent`), including progress and error messages, is logged to the console with the prefix `[UpscalerOrchestrator]`. The setup message that turns logging on is logged too; `log: false` in a later setup turns it off.
+
+Images are not logged: they are replaced by a short description. The messages actually exchanged are not modified.
+
+| Image | Logged as |
+|-------|-----------|
+| `ImageBitmap` | `[ImageBitmap 1024×768]` |
+| `ImageData` | `[ImageData 1024×768]` |
+| `Blob` / `File` | `[Blob image/webp, 482113 bytes]` / `[File "photo.jpg" image/jpeg, 1843921 bytes]` |
+| data URL | `[data URL image/png, 1.3 MB]` |
+| plain URL | the URL itself |
+
+```text
+[UpscalerOrchestrator] ← received { action: 'render', requestId: 3, image: '[ImageBitmap 1024×768]', operations: [...] }
+[UpscalerOrchestrator] → sent { action: 'render', requestId: 3, status: 'success', image: '[data URL image/png, 5.1 MB]', width: 2048, ... }
+```
+
+Worker logs appear in the browser console of the page (in Chrome and Firefox, in the worker's own context).
 
 ## Error codes
 
@@ -190,17 +263,20 @@ A model's script is downloaded the first time an operation requests it and stays
 | `INVALID_MESSAGE` | — | The message is not an object |
 | `MISSING_ACTION` | — | `action` missing or empty |
 | `INVALID_ACTION` | — | `action` other than `setup`/`render` (`details.allowed`) |
-| `INVALID_PARAMS` | both | Missing or wrongly typed parameter, invalid URL or version (`details.index` for operations) |
+| `INVALID_PARAMS` | both | Missing or wrongly typed parameter, invalid URL, version or model name (`details.param`, plus `details.index` for `operations` and `preloadModels`) |
 | `UNSUPPORTED_WORKER` | both | Worker created as a module |
 | `IMPORT_FAILED` | both | No source could be loaded (`details.attempts`) |
 | `UNSUPPORTED_ENV` | render | APIs missing in the worker (`OffscreenCanvas`, `createImageBitmap`, `ImageData`) |
 | `IMAGE_DECODE_FAILED` | render | Image could not be downloaded or decoded |
-| `MODEL_LOAD_FAILED` | render | Model UMD script not loaded (`details.model`, `details.attempts`) |
-| `RENDER_FAILED` | render | Error during an operation (`details.step`, `details.model`) |
+| `MODEL_LOAD_FAILED` | both | Model script or weights not loaded (`details.model`, `details.stage`: `'script'` or `'weights'`, `details.attempts` for scripts). In `setup` it is reported in `preload.failed`, not as an error |
+| `RENDER_FAILED` | render | An operation failed (`details.step`, `details.model`, `details.completedSteps`, `details.skippedSteps`, `details.steps`), or all operations failed with `stopWhenFails: false` |
 | `OUTPUT_ENCODE_FAILED` | render | Error while encoding the final image |
+| `WORKER_UNUSABLE` | both | The GPU context was lost earlier: terminate the worker and create a new one (`details.recreateWorker: true`) |
 | `UNEXPECTED_ERROR` | — | Unclassified error |
 
 Errors raised by the implicit setup of a `render` (`INVALID_PARAMS`, `UNSUPPORTED_WORKER`, `IMPORT_FAILED`, …) carry `details.phase: 'setup'`.
+
+Errors caused by an unrecoverable condition (`RENDER_FAILED`, `MODEL_LOAD_FAILED`, `OUTPUT_ENCODE_FAILED`) also carry `details.unrecoverable: true`, `details.reason` and `details.recreateWorker` (see [Failure handling](#failure-handling)).
 
 ### Load diagnosis (`details.attempts[]`)
 
@@ -292,6 +368,31 @@ await send({
 await send({ action: 'setup', upscalerVersion: '1.0.0-beta.19', tfjsVersion: '4.11.0' });
 ```
 
+### Setup with model preloading
+
+```js
+// at page load: libraries + the models the page will use, weights included
+const info = await send({
+  action: 'setup',
+  preloadModels: ['MaximDeblurring', 'ESRGANSlim2x', { model: 'ESRGANThick4x', modelVersion: '1.0.0' }]
+});
+console.log('ready:', info.preload.loaded);
+for (const { model, error } of info.preload.failed) {
+  console.warn(`${model} not preloaded (${error.code}): it will be retried by the first render that uses it`);
+}
+
+// later, more models can be preloaded with another setup
+await send({ action: 'setup', preloadModels: ['MaximDenoising'] });
+```
+
+### Setup with logging
+
+```js
+await send({ action: 'setup', log: true });   // from now on every message is logged
+// ...
+await send({ action: 'setup', log: false });  // logging off, nothing else changes
+```
+
 ### Render: 2× upscaling and deblurring, result in an `<img>`
 
 
@@ -360,16 +461,45 @@ await send({
 }, [bitmap]);
 ```
 
+### Continue when an operation fails
+
+```js
+const result = await send({
+  action: 'render',
+  image: bitmap,
+  operations: [{ model: 'MaximDenoising' }, { model: 'MaximDeblurring' }, { model: 'ESRGANSlim2x' }],
+  stopWhenFails: false // this render only; or set it once with setup
+}, [bitmap]);
+
+if (result.partial) {
+  for (const step of result.steps.filter((s) => s.status === 'failed')) {
+    console.warn(`operation ${step.index} (${step.model}) skipped: ${step.error.message}`);
+  }
+}
+output.src = result.image; // result of the operations that succeeded
+```
+
 ### Error handling
 
 ```js
 try {
   await send({ action: 'render', image: bitmap, operations: [{ model: 'ESRGANThick8x' }] }, [bitmap]);
 } catch (err) {
+  if (err.details?.recreateWorker) {
+    // GPU context lost (or WORKER_UNUSABLE): this worker cannot be used anymore
+    worker.terminate();
+    worker = new Worker('/js/upscalerOrchestrator.ww.js'); // re-attach onmessage
+    return;
+  }
+  if (err.details?.unrecoverable) {
+    // e.g. gpu_out_of_memory: retry with a smaller image or a lighter model
+    console.warn(`unrecoverable error (${err.details.reason}):`, err.message);
+    return;
+  }
   switch (err.code) {
     case 'IMPORT_FAILED':     console.warn('library not loaded', err.details.attempts); break;
-    case 'MODEL_LOAD_FAILED': console.warn(err.details.attempts); break;
-    case 'RENDER_FAILED':     console.error(`step ${err.details.step}`, err.message); break;
+    case 'MODEL_LOAD_FAILED': console.warn(`model ${err.details.model} not loaded (${err.details.stage})`); break;
+    case 'RENDER_FAILED':     console.error(`step ${err.details.step}`, err.message, err.details.skippedSteps); break;
     default:                  console.error(err.code, err.message);
   }
 }
@@ -377,11 +507,12 @@ try {
 
 ## Notes
 
-- **Memory**: the final size is the product of the scale factors in the chain (e.g. 1000 px with `ESRGANSlim4x` → 4000 px). 8× variants and chains of several upscalings can exhaust GPU memory and crash the tab without the worker being able to catch the error.
+- **Memory**: the final size is the product of the scale factors in the chain (e.g. 1000 px with `ESRGANSlim4x` → 4000 px). 8× variants and chains of several upscalings can exhaust GPU memory: when TensorFlow.js reports it the render stops with `gpu_out_of_memory`, but a crash of the tab cannot be caught by the worker.
+- **Continuing after a failure** (`stopWhenFails: false`) makes sense for errors of a single model; it never applies to unrecoverable errors, which always stop the render.
 - **Render queue**: one render at a time; a failed render does not block the next ones.
 - **MAXIM**: unquantized models, heavier and slower than ESRGAN; not yet verified with `upscaler@1.0.0-beta.19`.
 - **`image` as a cross-origin URL**: the server must allow CORS, otherwise `IMAGE_DECODE_FAILED`.
 
 ## Credits
 
-Code and documentation built with the assistance of [Claude](https://claude.ai) (Anthropic).
+Code and documentation built with the assistance of [Claude](https://claude.ai) (Anthropic, Claude Opus 5.5, via the Claude app and Claude Code).

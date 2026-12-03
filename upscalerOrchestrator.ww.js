@@ -3,7 +3,8 @@
  *
  * CLASSIC (non-module) Web Worker that orchestrates UpscalerJS.
  *
- * Built with the assistance of Claude (Anthropic) — https://claude.ai
+ * Built with the assistance of Claude (Anthropic, Claude Opus 5.5, via the Claude app
+ * and Claude Code) — https://claude.ai
  *
  *   const worker = new Worker('upscalerOrchestrator.ww.js'); // NOT { type: 'module' }
  *
@@ -13,7 +14,10 @@
  *            on error: { ..., status: 'error', error: { code, message, details? } }
  *
  * ── action = 'setup' ────────────────────────────────────────────────────────
- * Params (all optional):
+ * Optional: a render runs the setup by itself when needed. Use it to preload the
+ * libraries/models or to change the configuration.
+ *
+ * Loading params (used only by the first successful setup, ignored afterwards):
  *   upscalerUrl    : string | string[]   local path(s) of upscaler.min.js (UMD)
  *   tfjsUrl        : string | string[]   local path(s) of tf.min.js
  *                                         (ignored if `tf` is already present in the worker)
@@ -21,15 +25,29 @@
  *   upscalerVersion: string (default '1.0.0-beta.19') npm version/range/tag for the CDNs
  *   tfjsVersion    : string (default '4.11.0')        npm version/range/tag for the CDNs
  *                    Versions apply only to CDN URLs, not to local paths.
+ * Configuration params (applied by every setup; omitted = unchanged):
+ *   log            : boolean (default false) log every received/sent message to the console,
+ *                    images replaced by a short description
+ *   stopWhenFails  : boolean (default true) stop the render at the first failed operation;
+ *                    with false the failed operation is skipped. Can be overridden per render.
+ * Preload (processed by every setup):
+ *   preloadModels  : array of model names | { model, modelVersion } | { urls, global }
+ *                    models (script + weights) loaded and cached before answering
  *
  * Relative paths are resolved against the worker URL.
  * UpscalerJS (UMD) requires TensorFlow.js as the global `tf`: it is loaded first.
  *
- * Setup also returns availableModels (accepted names) and, if already done, loadedModels.
+ * Success response:
+ *   { status: 'success', alreadyLoaded, sources, availableModels, config, loadedModels,
+ *     preload?: { loaded: [names], failed: [{ model, error }] },
+ *     requestedVersions, tfVersion, failedAttempts }  (last three only when loading now)
+ *   A partially failed preload does not fail the setup.
  *
  * ── action = 'render' ───────────────────────────────────────────────────────
  * A render can be sent right after creating the worker, without a prior 'setup':
  * the setup runs transparently first (see `setup` below and the 'setup' phase message).
+ * A render waits for the libraries and for the models it uses, including models still
+ * being preloaded (never downloaded twice).
  *
  * Params:
  *   image       (required) ImageBitmap (recommended, transferable) | ImageData
@@ -48,21 +66,33 @@
  *   outputQuality  0..1 for image/jpeg and image/webp (optional)
  *   reportProgress boolean (default false): send intermediate messages with status 'progress'
  *                  and phase 'render'
+ *   stopWhenFails  boolean (optional): overrides the setup configuration for this render
  *   setup          object (optional): same params as action 'setup', used only if the
  *                  setup has not been done yet; ignored otherwise
  *
  * Success response:
  *   { status: 'success', image: string | Blob, width, height, mimeType, bytes,
- *     steps: [{ index, model, inputSize, outputSize, ms }], setupMs, totalMs }
+ *     steps: [{ index, model, status: 'done' | 'failed', inputSize, outputSize?, error?, ms }],
+ *     failedSteps, partial, setupMs, totalMs }
+ *   failedSteps > 0 (partial: true) only with stopWhenFails false.
  *   setupMs is 0 when the setup was already done; totalMs includes setupMs.
  * Intermediate messages:
  *   - only when the render triggered the setup, always sent, once:
- *     { status: 'progress', phase: 'setup', alreadyLoaded: false, sources, requestedVersions,
- *       availableModels, tfVersion, failedAttempts, setupMs }
+ *     { status: 'progress', phase: 'setup', ...same content as the setup response, setupMs }
  *   - only with reportProgress:
  *     { status: 'progress', phase: 'render', step, totalSteps, model, progress: 0..1 }
  * If the implicit setup fails, the render ends with a final error message
  * (code from the setup, e.g. IMPORT_FAILED) and details.phase = 'setup'.
+ *
+ * Failures:
+ *   - stopWhenFails true: the first failed operation ends the render with an error;
+ *     details: { step, model, completedSteps, skippedSteps, steps }
+ *   - stopWhenFails false: failed operations are skipped (the next one receives the last
+ *     good image); if all operations fail the render ends with RENDER_FAILED
+ *   - unrecoverable errors (GPU out of memory, GPU context lost, GPU limits, backend errors)
+ *     always stop the render; details: { unrecoverable: true, reason, recreateWorker }.
+ *     After a lost GPU context every request answers WORKER_UNUSABLE.
+ *     Detection is heuristic; a browser/GPU crash that kills the tab cannot be caught.
  *
  * Render requests run one at a time (queue), so GPU memory usage does not overlap.
  *
@@ -70,15 +100,17 @@
  *   INVALID_MESSAGE        message is not an object
  *   MISSING_ACTION         action property missing/empty
  *   INVALID_ACTION         action not allowed
- *   INVALID_PARAMS         wrong parameter types or invalid URLs (details.index for operations)
+ *   INVALID_PARAMS         wrong parameter types or invalid URLs
+ *                          (details.param and details.index for operations/preloadModels)
  *   UNSUPPORTED_WORKER     worker created as a module (importScripts unavailable)
  *   UNSUPPORTED_ENV        APIs missing in the worker (OffscreenCanvas, createImageBitmap, ImageData)
  *   IMPORT_FAILED          no source could be loaded; details.attempts holds the diagnosis
  *                          (details.phase = 'setup' when raised by an implicit setup)
  *   IMAGE_DECODE_FAILED    input image could not be downloaded/decoded
- *   MODEL_LOAD_FAILED      model UMD script not loaded (details.attempts)
- *   RENDER_FAILED          error during an operation (details.step, details.model)
+ *   MODEL_LOAD_FAILED      model script or weights not loaded (details.model, details.stage)
+ *   RENDER_FAILED          error during an operation (details.step, details.model, ...)
  *   OUTPUT_ENCODE_FAILED   error while encoding the final image
+ *   WORKER_UNUSABLE        the GPU context was lost: terminate and recreate the worker
  *   UNEXPECTED_ERROR       unclassified error
  *
  * Per-attempt diagnosis (attempts[].reason):
@@ -245,10 +277,15 @@ const state = {
 	UpscalerCtor: null,
 	sources: null, // { tfjs, upscaler } URLs actually loaded
 	setupPromise: null, // serializes concurrent setups
-	models: new Map(), // model key -> { definition, url }
-	upscalers: new Map(), // model key -> Upscaler instance
+	config: { log: false, stopWhenFails: true }, // updated by every setup
+	definitions: new Map(), // model key -> { definition, url } (UMD script already run)
+	upscalers: new Map(), // model key -> Promise<Upscaler> (shared by preloads and renders)
+	loadedModels: new Set(), // model keys whose weights are loaded
+	broken: null, // { reason } once the GPU context is lost: the worker is unusable
 	renderQueue: Promise.resolve(), // serializes renders
 };
+
+const LOG_PREFIX = "[UpscalerOrchestrator]";
 
 // ─── Utility ────────────────────────────────────────────────────────────────
 
@@ -262,7 +299,150 @@ class OrchestratorError extends Error {
 }
 
 function reply(action, requestId, payload) {
-	self.postMessage({ action, requestId, ...payload });
+	const message = { action, requestId, ...payload };
+	logMessage("→ sent", message);
+	self.postMessage(message);
+}
+
+// ─── Logging ────────────────────────────────────────────────────────────────
+
+function formatBytes(n) {
+	if (n < 1024) return `${n} B`;
+	if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+	return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Short description of an image payload, logged instead of the image itself. */
+function describeImage(value) {
+	if (typeof ImageBitmap !== "undefined" && value instanceof ImageBitmap) {
+		return `[ImageBitmap ${value.width}×${value.height}]`;
+	}
+	if (typeof ImageData !== "undefined" && value instanceof ImageData) {
+		return `[ImageData ${value.width}×${value.height}]`;
+	}
+	if (typeof Blob !== "undefined" && value instanceof Blob) {
+		const kind =
+			typeof value.name === "string" ? `File "${value.name}"` : "Blob";
+		return `[${kind} ${value.type || "unknown type"}, ${value.size} bytes]`;
+	}
+	if (typeof value === "string") {
+		const match = /^data:([^;,]*)/.exec(value);
+		if (match) {
+			return `[data URL ${match[1] || "unknown type"}, ${formatBytes(value.length)}]`;
+		}
+		return value; // a plain URL is useful as it is
+	}
+	return `[${typeof value}]`;
+}
+
+/** Shallow copy of a message with the image replaced by its description. */
+function sanitizeForLog(message) {
+	if (!message || typeof message !== "object" || !("image" in message)) {
+		return message;
+	}
+	return { ...message, image: describeImage(message.image) };
+}
+
+function logMessage(direction, message) {
+	if (!state.config.log) return;
+	console.log(`${LOG_PREFIX} ${direction}`, sanitizeForLog(message));
+}
+
+/**
+ * Applies a `log` flag before the incoming message is logged, so the message that
+ * turns logging on is logged too. Full validation happens later in the handlers.
+ */
+function applyLogFlagEarly(message) {
+	if (!message || typeof message !== "object") return;
+	if (message.action === "setup" && typeof message.log === "boolean") {
+		state.config.log = message.log;
+	} else if (
+		message.action === "render" &&
+		!state.ready &&
+		message.setup &&
+		typeof message.setup.log === "boolean"
+	) {
+		state.config.log = message.setup.log;
+	}
+}
+
+// ─── Unrecoverable errors ───────────────────────────────────────────────────
+
+/**
+ * Heuristic classification: TensorFlow.js does not type its errors, so the reason is
+ * inferred from the message (texts from the tfjs 4.11 WebGL backend and WebGPU).
+ * Order matters: the first match wins.
+ */
+const UNRECOVERABLE_PATTERNS = [
+	[
+		"gpu_context_lost",
+		/CONTEXT_LOST_WEBGL|context (?:was )?lost|disposed GPGPUContext|device (?:was )?lost/i,
+	],
+	[
+		"gpu_out_of_memory",
+		/OUT_OF_MEMORY|out ?of ?memory|\bOOM\b|failed to allocate/i,
+	],
+	["gpu_limit_exceeded", /greater than WebGL maximum/i],
+	[
+		"backend_error",
+		/Failed to compile (?:fragment|vertex) shader|WebGL is disabled|Cannot get WebGL rendering context|GL context does not support/i,
+	],
+	["out_of_memory", /Array buffer allocation failed/i],
+];
+
+/** True when the WebGL context of the tfjs backend is lost (internal API, guarded). */
+function isGpuContextLost() {
+	try {
+		const gl = self.tf?.backend?.()?.gpgpu?.gl;
+		return typeof gl?.isContextLost === "function" && gl.isContextLost();
+	} catch (_) {
+		return false;
+	}
+}
+
+/** @returns {string|null} reason of an unrecoverable error, or null */
+function classifyUnrecoverable(err) {
+	if (isGpuContextLost()) return "gpu_context_lost";
+	const text = `${err?.name ?? ""} ${err?.message ?? String(err)}`;
+	for (const [reason, pattern] of UNRECOVERABLE_PATTERNS) {
+		if (pattern.test(text)) return reason;
+	}
+	return null;
+}
+
+/** Details added to an error caused by an unrecoverable condition. */
+function unrecoverableDetails(reason) {
+	if (!reason) return {};
+	if (reason === "gpu_context_lost") state.broken = { reason };
+	return {
+		unrecoverable: true,
+		reason,
+		recreateWorker: reason === "gpu_context_lost",
+	};
+}
+
+/** Normalizes any thrown value into { code, message, details, reason }. */
+function analyzeError(err, fallbackCode) {
+	const isKnown = err instanceof OrchestratorError;
+	const reason =
+		isKnown && err.details?.unrecoverable
+			? err.details.reason
+			: classifyUnrecoverable(err);
+	return {
+		code: isKnown ? err.code : fallbackCode,
+		message: err?.message ? err.message : String(err),
+		details: isKnown ? err.details : undefined,
+		reason,
+	};
+}
+
+function assertUsable() {
+	if (!state.broken) return;
+	throw new OrchestratorError(
+		"WORKER_UNUSABLE",
+		`The worker cannot be used anymore after an unrecoverable error (${state.broken.reason}): terminate it and create a new one`,
+		{ unrecoverable: true, reason: state.broken.reason, recreateWorker: true },
+	);
 }
 
 function replyError(action, requestId, err) {
@@ -479,23 +659,56 @@ function ensureSetup(params) {
 	return state.setupPromise;
 }
 
-async function handleSetup(params, requestId) {
-	if (state.ready) {
-		reply("setup", requestId, {
-			status: "success",
-			alreadyLoaded: true,
-			sources: state.sources,
-			availableModels: Object.keys(MODEL_REGISTRY),
-			loadedModels: [...state.models.keys()],
-		});
-		return;
+/** Validates the configuration params (log, stopWhenFails): only the given ones. */
+function normalizeConfig(params) {
+	const config = {};
+	for (const key of ["log", "stopWhenFails"]) {
+		if (params[key] === undefined) continue;
+		if (typeof params[key] !== "boolean") {
+			throw new OrchestratorError(
+				"INVALID_PARAMS",
+				`${key} must be a boolean`,
+				{
+					param: key,
+				},
+			);
+		}
+		config[key] = params[key];
 	}
-	const result = await ensureSetup(params);
-	reply("setup", requestId, {
-		status: "success",
-		alreadyLoaded: false,
-		...result,
-	});
+	return config;
+}
+
+/**
+ * Full setup: validates everything first (no download on invalid params), applies the
+ * configuration, loads the libraries once and preloads the requested models.
+ */
+async function runSetup(params) {
+	const config = normalizeConfig(params);
+	const preloadSpecs = normalizePreloadModels(params.preloadModels);
+	Object.assign(state.config, config);
+
+	const base = state.ready
+		? {
+				alreadyLoaded: true,
+				sources: state.sources,
+				availableModels: Object.keys(MODEL_REGISTRY),
+			}
+		: { alreadyLoaded: false, ...(await ensureSetup(params)) };
+
+	const preload =
+		preloadSpecs.length > 0 ? await preloadModels(preloadSpecs) : undefined;
+
+	return {
+		...base,
+		config: { ...state.config },
+		loadedModels: [...state.loadedModels],
+		...(preload ? { preload } : {}),
+	};
+}
+
+async function handleSetup(params, requestId) {
+	const result = await runSetup(params);
+	reply("setup", requestId, { status: "success", ...result });
 }
 
 // ─── Render: validation ─────────────────────────────────────────────────────
@@ -507,30 +720,26 @@ function isNonNegativeInt(n) {
 	return Number.isInteger(n) && n >= 0;
 }
 
-/** Validates a single operation and fills in the defaults. */
-function normalizeOperation(raw, index) {
+/**
+ * Validates a model reference (registered name or { urls, global }) and builds its spec.
+ * @param path   label used in error messages, e.g. "operations[0]"
+ * @param param  "operations" | "preloadModels", reported in details.param
+ */
+function normalizeModelSpec(model, modelVersion, path, index, param) {
 	const fail = (message) => {
-		throw new OrchestratorError("INVALID_PARAMS", message, { index });
+		throw new OrchestratorError("INVALID_PARAMS", message, { param, index });
 	};
 
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-		fail(`operations[${index}] must be an object`);
-	}
-	const op = { ...DEFAULT_OPERATION, ...raw };
-
-	// Model: registered name or { urls, global }
-	let modelSpec;
-	if (typeof op.model === "string") {
-		const name = resolveModelName(op.model);
+	if (typeof model === "string") {
+		const name = resolveModelName(model);
 		const entry = name && MODEL_REGISTRY[name];
-		if (!entry)
-			fail(`operations[${index}].model: model "${op.model}" is not registered`);
+		if (!entry) fail(`${path}.model: model "${model}" is not registered`);
 		const version = normalizeVersion(
-			op.modelVersion,
-			`operations[${index}].modelVersion`,
+			modelVersion,
+			`${path}.modelVersion`,
 			entry.version,
 		);
-		modelSpec = {
+		return {
 			key: `${name}@${version}`,
 			label: name,
 			urls: [
@@ -539,26 +748,78 @@ function normalizeOperation(raw, index) {
 			],
 			globals: entry.globals,
 		};
-	} else if (
-		op.model &&
-		typeof op.model === "object" &&
-		!Array.isArray(op.model)
-	) {
-		const { urls, global } = op.model;
+	}
+	if (model && typeof model === "object" && !Array.isArray(model)) {
+		const { urls, global } = model;
 		if (typeof global !== "string" || !/^[A-Za-z_$][\w$]*$/.test(global)) {
-			fail(`operations[${index}].model.global must be a valid JS identifier`);
+			fail(`${path}.model.global must be a valid JS identifier`);
 		}
-		const list = normalizeUrls(urls, `operations[${index}].model.urls`);
-		if (list.length === 0) fail(`operations[${index}].model.urls is required`);
-		modelSpec = {
+		const list = normalizeUrls(urls, `${path}.model.urls`);
+		if (list.length === 0) fail(`${path}.model.urls is required`);
+		return {
 			key: `custom:${global}:${list.join("|")}`,
 			label: global,
 			urls: list,
 			globals: [global],
 		};
-	} else {
-		fail(`operations[${index}].model must be a string or { urls, global }`);
 	}
+	return fail(`${path}.model must be a string or { urls, global }`);
+}
+
+/** Validates setup.preloadModels; returns unique model specs ([] when empty/null). */
+function normalizePreloadModels(value) {
+	if (value === undefined || value === null) return [];
+	if (!Array.isArray(value)) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"preloadModels must be an array of model names, { model, modelVersion } or { urls, global }",
+			{ param: "preloadModels" },
+		);
+	}
+	const specs = value.map((entry, i) => {
+		const path = `preloadModels[${i}]`;
+		const isWrapper =
+			entry &&
+			typeof entry === "object" &&
+			!Array.isArray(entry) &&
+			"model" in entry;
+		return isWrapper
+			? normalizeModelSpec(
+					entry.model,
+					entry.modelVersion,
+					path,
+					i,
+					"preloadModels",
+				)
+			: normalizeModelSpec(entry, undefined, path, i, "preloadModels");
+	});
+	return [...new Map(specs.map((spec) => [spec.key, spec])).values()];
+}
+
+/** Validates a single operation and fills in the defaults. */
+function normalizeOperation(raw, index) {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			`operations[${index}] must be an object`,
+			{ param: "operations", index },
+		);
+	}
+	const op = { ...DEFAULT_OPERATION, ...raw };
+	const fail = (message) => {
+		throw new OrchestratorError("INVALID_PARAMS", message, {
+			param: "operations",
+			index,
+		});
+	};
+
+	const modelSpec = normalizeModelSpec(
+		op.model,
+		op.modelVersion,
+		`operations[${index}]`,
+		index,
+		"operations",
+	);
 
 	if (op.patchSize !== null && !isPositiveInt(op.patchSize)) {
 		fail(`operations[${index}].patchSize must be an integer > 0 or null`);
@@ -588,6 +849,7 @@ function normalizeRenderParams(params) {
 		outputType = "image/png",
 		outputQuality,
 		reportProgress = false,
+		stopWhenFails,
 		setup = {},
 	} = params;
 
@@ -631,6 +893,13 @@ function normalizeRenderParams(params) {
 			"reportProgress must be a boolean",
 		);
 	}
+	if (stopWhenFails !== undefined && typeof stopWhenFails !== "boolean") {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"stopWhenFails must be a boolean",
+			{ param: "stopWhenFails" },
+		);
+	}
 	if (setup === null || typeof setup !== "object" || Array.isArray(setup)) {
 		throw new OrchestratorError(
 			"INVALID_PARAMS",
@@ -645,6 +914,7 @@ function normalizeRenderParams(params) {
 		outputType,
 		outputQuality,
 		reportProgress,
+		stopWhenFails,
 		setup,
 	};
 }
@@ -739,11 +1009,29 @@ function blobToDataURL(blob) {
 
 // ─── Render: models ─────────────────────────────────────────────────────────
 
-async function getUpscaler(modelSpec) {
-	const cached = state.upscalers.get(modelSpec.key);
-	if (cached) return cached;
+/**
+ * Returns the Upscaler of a model, loading it at most once: concurrent callers
+ * (preloads and renders) share the same promise. A failed load is removed from
+ * the cache, so the next request retries.
+ */
+function getUpscaler(modelSpec) {
+	let pending = state.upscalers.get(modelSpec.key);
+	if (!pending) {
+		pending = createUpscaler(modelSpec);
+		state.upscalers.set(modelSpec.key, pending);
+		pending.catch(() => {
+			if (state.upscalers.get(modelSpec.key) === pending) {
+				state.upscalers.delete(modelSpec.key);
+			}
+		});
+	}
+	return pending;
+}
 
-	let definition;
+/** Runs the model UMD script once and returns its definition. */
+async function loadModelDefinition(modelSpec) {
+	const cached = state.definitions.get(modelSpec.key);
+	if (cached) return cached.definition;
 	try {
 		const loaded = await loadFirstAvailable(
 			modelSpec.urls,
@@ -757,44 +1045,189 @@ async function getUpscaler(modelSpec) {
 			},
 			`model ${modelSpec.label}`,
 		);
-		definition = loaded.value;
-		state.models.set(modelSpec.key, { definition, url: loaded.url });
+		state.definitions.set(modelSpec.key, {
+			definition: loaded.value,
+			url: loaded.url,
+		});
+		return loaded.value;
 	} catch (err) {
 		if (err instanceof OrchestratorError && err.code === "IMPORT_FAILED") {
 			throw new OrchestratorError("MODEL_LOAD_FAILED", err.message, {
 				model: modelSpec.label,
+				stage: "script",
 				...err.details,
 			});
 		}
 		throw err;
 	}
+}
 
+/** Creates the Upscaler and waits for its weights (`ready` in UpscalerJS 1.x). */
+async function createUpscaler(modelSpec) {
+	const definition = await loadModelDefinition(modelSpec);
 	const upscaler = new state.UpscalerCtor({ model: definition });
-	state.upscalers.set(modelSpec.key, upscaler);
+	try {
+		if (upscaler.ready && typeof upscaler.ready.then === "function") {
+			await upscaler.ready;
+		} else if (typeof upscaler.getModel === "function") {
+			await upscaler.getModel();
+		}
+	} catch (err) {
+		try {
+			await upscaler.dispose?.();
+		} catch (_) {
+			// the instance is discarded anyway
+		}
+		throw new OrchestratorError(
+			"MODEL_LOAD_FAILED",
+			`Unable to load the weights of model ${modelSpec.label}: ${err?.message ? err.message : err}`,
+			{
+				model: modelSpec.label,
+				stage: "weights",
+				...unrecoverableDetails(classifyUnrecoverable(err)),
+			},
+		);
+	}
+	state.loadedModels.add(modelSpec.key);
 	return upscaler;
+}
+
+/** Preloads models in parallel; never throws, failures are reported. */
+async function preloadModels(specs) {
+	const results = await Promise.allSettled(specs.map(getUpscaler));
+	const loaded = [];
+	const failed = [];
+	results.forEach((result, i) => {
+		if (result.status === "fulfilled") {
+			loaded.push(specs[i].label);
+			return;
+		}
+		const info = analyzeError(result.reason, "MODEL_LOAD_FAILED");
+		failed.push({
+			model: specs[i].label,
+			error: {
+				code: info.code,
+				message: info.message,
+				...(info.details !== undefined ? { details: info.details } : {}),
+			},
+		});
+	});
+	return { loaded, failed };
 }
 
 // ─── Render: execution ──────────────────────────────────────────────────────
 
+/** Error that ends a render, listing what was completed and what was skipped. */
+function stopError(
+	info,
+	index,
+	label,
+	steps,
+	total,
+	cause,
+	beforeAnyWork = false,
+) {
+	const completedSteps = steps
+		.filter((step) => step.status === "done")
+		.map((step) => step.index);
+	const skippedSteps = [];
+	for (let k = beforeAnyWork ? 0 : index + 1; k < total; k++) {
+		if (k !== index) skippedSteps.push(k);
+	}
+	const why = info.reason
+		? `unrecoverable error: ${info.reason}`
+		: "stopWhenFails";
+	const skipped =
+		skippedSteps.length > 0
+			? ` Operations ${skippedSteps.join(", ")} skipped (${why}).`
+			: info.reason
+				? ` Render stopped (${why}).`
+				: "";
+	const none = beforeAnyWork ? " No operation was executed." : "";
+	return new OrchestratorError(
+		info.code,
+		`Operation ${index} (${label}) failed: ${info.message}.${skipped}${none}`,
+		{
+			...(info.details || {}),
+			step: index,
+			model: label,
+			cause,
+			completedSteps,
+			skippedSteps,
+			steps,
+			...unrecoverableDetails(info.reason),
+		},
+	);
+}
+
 async function doRender(opts, requestId, setupMs) {
 	const tf = self.tf;
+	const stopWhenFails = opts.stopWhenFails ?? state.config.stopWhenFails;
+	const total = opts.operations.length;
 
 	const t0 = performance.now();
 	const imageData = await toImageData(opts.image);
 
-	// Preload all models before starting: network errors surface immediately
-	const upscalers = [];
-	for (const op of opts.operations) upscalers.push(await getUpscaler(op.model));
-
-	let current = tf.browser.fromPixels(imageData, 3); // int32 [h, w, 3], 0..255
+	// Models of all operations, loaded in parallel (shared with pending preloads)
+	const loads = await Promise.allSettled(
+		opts.operations.map((op) => getUpscaler(op.model)),
+	);
 	const steps = [];
 
+	// With stopWhenFails, a model that cannot be loaded ends the render before any work
+	if (stopWhenFails) {
+		const first = loads.findIndex((load) => load.status === "rejected");
+		if (first !== -1) {
+			const info = analyzeError(loads[first].reason, "MODEL_LOAD_FAILED");
+			throw stopError(
+				info,
+				first,
+				opts.operations[first].model.label,
+				steps,
+				total,
+				"model_load",
+				true,
+			);
+		}
+	}
+
+	let current;
 	try {
-		for (let i = 0; i < opts.operations.length; i++) {
+		current = tf.browser.fromPixels(imageData, 3); // int32 [h, w, 3], 0..255
+	} catch (err) {
+		const reason = classifyUnrecoverable(err);
+		throw new OrchestratorError(
+			"RENDER_FAILED",
+			`Unable to load the image into TensorFlow.js: ${err?.message ? err.message : err}`,
+			{ step: null, ...unrecoverableDetails(reason) },
+		);
+	}
+
+	try {
+		for (let i = 0; i < total; i++) {
 			const op = opts.operations[i];
-			const upscaler = upscalers[i];
+			const label = op.model.label;
 			const inputSize = { width: current.shape[1], height: current.shape[0] };
 			const ts = performance.now();
+			const fail = (info, cause) => {
+				if (info.reason || stopWhenFails) {
+					throw stopError(info, i, label, steps, total, cause);
+				}
+				steps.push({
+					index: i,
+					model: label,
+					status: "failed",
+					inputSize,
+					error: { code: info.code, message: info.message },
+					ms: Math.round(performance.now() - ts),
+				});
+			};
+
+			if (loads[i].status === "rejected") {
+				fail(analyzeError(loads[i].reason, "MODEL_LOAD_FAILED"), "model_load");
+				continue;
+			}
+			const upscaler = loads[i].value;
 
 			const execOptions = { output: "tensor" };
 			if (op.patchSize !== null) {
@@ -806,8 +1239,8 @@ async function doRender(opts, requestId, setupMs) {
 							status: "progress",
 							phase: "render",
 							step: i,
-							totalSteps: opts.operations.length,
-							model: op.model.label,
+							totalSteps: total,
+							model: label,
 							progress: rate,
 						});
 					};
@@ -821,26 +1254,20 @@ async function doRender(opts, requestId, setupMs) {
 						? upscaler.execute
 						: upscaler.upscale;
 				next = await run.call(upscaler, current, execOptions);
+				if (!next || typeof next.dispose !== "function") {
+					throw new Error("the model did not return a tensor");
+				}
 			} catch (err) {
-				throw new OrchestratorError(
-					"RENDER_FAILED",
-					`Operation ${i} (${op.model.label}) failed: ${err?.message ? err.message : err}`,
-					{ step: i, model: op.model.label },
-				);
-			}
-			if (!next || typeof next.dispose !== "function") {
-				throw new OrchestratorError(
-					"RENDER_FAILED",
-					`Operation ${i} (${op.model.label}) did not return a tensor`,
-					{ step: i, model: op.model.label },
-				);
+				fail(analyzeError(err, "RENDER_FAILED"), "execution");
+				continue;
 			}
 
 			current.dispose();
 			current = next;
 			steps.push({
 				index: i,
-				model: op.model.label,
+				model: label,
+				status: "done",
 				inputSize,
 				outputSize: {
 					width: current.shape[current.rank - 2],
@@ -848,6 +1275,15 @@ async function doRender(opts, requestId, setupMs) {
 				},
 				ms: Math.round(performance.now() - ts),
 			});
+		}
+
+		const failedSteps = steps.filter((step) => step.status === "failed").length;
+		if (failedSteps === total) {
+			throw new OrchestratorError(
+				"RENDER_FAILED",
+				`All ${total} operations failed: no image was produced`,
+				{ completedSteps: [], skippedSteps: [], steps },
+			);
 		}
 
 		let encoded;
@@ -860,7 +1296,8 @@ async function doRender(opts, requestId, setupMs) {
 		} catch (err) {
 			throw new OrchestratorError(
 				"OUTPUT_ENCODE_FAILED",
-				`Image encoding failed: ${err.message}`,
+				`Image encoding failed: ${err?.message ? err.message : err}`,
+				unrecoverableDetails(classifyUnrecoverable(err)),
 			);
 		}
 
@@ -877,6 +1314,8 @@ async function doRender(opts, requestId, setupMs) {
 			// size of the encoded image file; a data URL string is ~4/3 larger (base64)
 			bytes: encoded.blob.size,
 			steps,
+			failedSteps,
+			partial: failedSteps > 0,
 			setupMs,
 			totalMs: Math.round(performance.now() - t0) + setupMs,
 		});
@@ -894,7 +1333,7 @@ async function setupForRender(setupParams, requestId) {
 	const ts = performance.now();
 	let result;
 	try {
-		result = await ensureSetup(setupParams);
+		result = await runSetup(setupParams);
 	} catch (err) {
 		const isKnown = err instanceof OrchestratorError;
 		throw new OrchestratorError(
@@ -907,7 +1346,6 @@ async function setupForRender(setupParams, requestId) {
 	reply("render", requestId, {
 		status: "progress",
 		phase: "setup",
-		alreadyLoaded: false,
 		...result,
 		setupMs,
 	});
@@ -935,6 +1373,9 @@ self.addEventListener("message", async (event) => {
 	const requestId = msg && typeof msg === "object" ? msg.requestId : undefined;
 	const action = msg && typeof msg === "object" ? msg.action : undefined;
 
+	applyLogFlagEarly(msg);
+	logMessage("← received", msg);
+
 	try {
 		if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
 			throw new OrchestratorError(
@@ -955,6 +1396,7 @@ self.addEventListener("message", async (event) => {
 				{ allowed: ALLOWED_ACTIONS },
 			);
 		}
+		assertUsable();
 		await HANDLERS[action](msg, requestId);
 	} catch (err) {
 		replyError(typeof action === "string" ? action : null, requestId, err);
