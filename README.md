@@ -327,21 +327,23 @@ Worker logs appear in the browser console of the page (in Chrome and Firefox, in
 
 ## Error codes
 
+In the *Action* column, **all** means `setup`, `render` and `probe` (for `render` and `probe` also through their implicit setup); **—** means any message, before its action is known.
+
 | Code | Action | Cause |
 |------|--------|-------|
 | `INVALID_MESSAGE` | — | The message is not an object |
 | `MISSING_ACTION` | — | `action` missing or empty |
-| `INVALID_ACTION` | — | `action` other than `setup`/`render` (`details.allowed`) |
+| `INVALID_ACTION` | — | `action` other than `setup`/`render`/`probe` (`details.allowed`) |
 | `INVALID_PARAMS` | all | Missing or wrongly typed parameter, invalid URL, version or model name (`details.param`, plus `details.index` for `operations` and `preloadModels`) |
-| `UNSUPPORTED_WORKER` | both | Worker created as a module |
-| `IMPORT_FAILED` | both | No source could be loaded (`details.attempts`) |
+| `UNSUPPORTED_WORKER` | all | Worker created as a module |
+| `IMPORT_FAILED` | all | No source could be loaded (`details.attempts`) |
 | `UNSUPPORTED_ENV` | render | APIs missing in the worker (`OffscreenCanvas`, `createImageBitmap`, `ImageData`) |
 | `IMAGE_DECODE_FAILED` | render | Image could not be downloaded or decoded |
-| `MODEL_LOAD_FAILED` | both | Model script or weights not loaded (`details.model`, `details.stage`: `'script'` or `'weights'`, `details.attempts` for scripts). In `setup` it is reported in `preload.failed`, not as an error |
+| `MODEL_LOAD_FAILED` | render | Model script or weights not loaded (`details.model`, `details.stage`: `'script'` or `'weights'`, `details.attempts` for scripts). In `setup` it is reported in `preload.failed` and in `probe` in the `benchmarks` entry, not as an error |
 | `RENDER_FAILED` | render | An operation failed (`details.step`, `details.model`, `details.completedSteps`, `details.skippedSteps`, `details.steps`), or all operations failed with `stopWhenFails: false` |
 | `OUTPUT_ENCODE_FAILED` | render | Error while encoding the final image |
 | `OUTPUT_TOO_LARGE` | render | The output would exceed the limit (`details.width`, `height`, `pixels`, `maxOutputPixels`, `source`); nothing was executed |
-| `WORKER_UNUSABLE` | both | The GPU context was lost earlier: terminate the worker and create a new one (`details.recreateWorker: true`) |
+| `WORKER_UNUSABLE` | all | The GPU context was lost earlier: terminate the worker and create a new one (`details.recreateWorker: true`) |
 | `UNEXPECTED_ERROR` | — | Unclassified error |
 
 Errors raised by the implicit setup of a `render` or `probe` (`INVALID_PARAMS`, `UNSUPPORTED_WORKER`, `IMPORT_FAILED`, …) carry `details.phase: 'setup'`.
