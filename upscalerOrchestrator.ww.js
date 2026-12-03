@@ -9,7 +9,7 @@
  *   const worker = new Worker('upscalerOrchestrator.ww.js'); // NOT { type: 'module' }
  *
  * ── Protocol ────────────────────────────────────────────────────────────────
- * Request:   { action: 'setup' | 'render', requestId?: any, ...params }
+ * Request:   { action: 'setup' | 'render' | 'probe', requestId?: any, ...params }
  * Response:  { action, requestId, status: 'success' | 'error', ...payload }
  *            on error: { ..., status: 'error', error: { code, message, details? } }
  *
@@ -30,6 +30,11 @@
  *                    images replaced by a short description
  *   stopWhenFails  : boolean (default true) stop the render at the first failed operation;
  *                    with false the failed operation is skipped. Can be overridden per render.
+ *   autoConfig     : boolean (default false) renders fill missing patchSize/padding from the
+ *                    probe benchmarks and apply the estimated output limit. Overridable per render.
+ *   maxOutputPixels: positive integer | null (default null = no limit) explicit output limit,
+ *                    always applied. Overridable per render.
+ *   targetTileMs   : positive number (default 100) target time per tile for recommendations
  * Preload (processed by every setup):
  *   preloadModels  : array of model names | { model, modelVersion } | { urls, global }
  *                    models (script + weights) loaded and cached before answering
@@ -67,13 +72,20 @@
  *   reportProgress boolean (default false): send intermediate messages with status 'progress'
  *                  and phase 'render'
  *   stopWhenFails  boolean (optional): overrides the setup configuration for this render
+ *   autoConfig     boolean (optional): overrides the setup configuration for this render
+ *   maxOutputPixels positive integer | null (optional): limit for this render; null disables
+ *                  any limit (explicit or estimated)
  *   setup          object (optional): same params as action 'setup', used only if the
  *                  setup has not been done yet; ignored otherwise
  *
  * Success response:
  *   { status: 'success', image: string | Blob, width, height, mimeType, bytes,
  *     steps: [{ index, model, status: 'done' | 'failed', inputSize, outputSize?, error?, ms }],
- *     failedSteps, partial, setupMs, totalMs }
+ *     failedSteps, partial, autoConfig?, outputLimit?, setupMs, totalMs }
+ *   steps[] also report patchSize, padding and auto: true when autoConfig filled them.
+ *   autoConfig:  { tier, maxOutputPixels, targetTileMs, probeFromCache, benchmarked }
+ *   outputLimit: { maxOutputPixels, source: 'render'|'setup'|'auto', checked,
+ *                  expected?: { width, height, pixels }, reason? }
  *   failedSteps > 0 (partial: true) only with stopWhenFails false.
  *   setupMs is 0 when the setup was already done; totalMs includes setupMs.
  * Intermediate messages:
@@ -96,6 +108,28 @@
  *
  * Render requests run one at a time (queue), so GPU memory usage does not overlap.
  *
+ * Output limit: checked after loading the models and before any processing, from the
+ * scale factors (registry, else model definition; skipped if unknown). Precedence:
+ * render maxOutputPixels > setup maxOutputPixels > estimate (only with autoConfig).
+ *
+ * ── action = 'probe' ────────────────────────────────────────────────────────
+ * Returns a report on the device, kept in cache. Runs the setup first if needed.
+ * Params:
+ *   benchmark  boolean (default false) time one 64×64 tile per model (second run, after
+ *              shader compilation); downloads the models if needed
+ *   models     models to benchmark (same forms as preloadModels); default: loaded models,
+ *              else ['ESRGANSlim2x']
+ *   refresh    boolean (default false) recompute capabilities and benchmarks
+ *   setup      object (optional): params for an implicit setup
+ * Success response:
+ *   { status: 'success', capabilities: { backend, webgl, webgpu, hardwareConcurrency,
+ *     deviceMemory, gpuRenderer }, benchmarks: { [model]: { msPerTile, firstRunMs, ... } },
+ *     recommendations: { tier, maxOutputPixels, targetTileMs, models: { [model]:
+ *     { patchSize, padding, estimatedTileMs } }, discouraged: [{ model, reason }] },
+ *     probedAt, fromCache, setupMs }
+ * Recommendations are heuristics (thresholds to be calibrated on real devices); autoConfig
+ * never changes the model of an operation, only patchSize/padding and the output limit.
+ *
  * Error codes:
  *   INVALID_MESSAGE        message is not an object
  *   MISSING_ACTION         action property missing/empty
@@ -110,6 +144,7 @@
  *   MODEL_LOAD_FAILED      model script or weights not loaded (details.model, details.stage)
  *   RENDER_FAILED          error during an operation (details.step, details.model, ...)
  *   OUTPUT_ENCODE_FAILED   error while encoding the final image
+ *   OUTPUT_TOO_LARGE       the output would exceed maxOutputPixels (nothing executed)
  *   WORKER_UNUSABLE        the GPU context was lost: terminate and recreate the worker
  *   UNEXPECTED_ERROR       unclassified error
  *
@@ -124,7 +159,7 @@
 // biome-ignore lint/suspicious/noRedundantUseStrict: no explanation
 "use strict";
 
-const ALLOWED_ACTIONS = Object.freeze(["setup", "render"]);
+const ALLOWED_ACTIONS = Object.freeze(["setup", "render", "probe"]);
 
 // Aligned default versions: upscaler 1.0.0-beta.19 declares peerDependency @tensorflow/tfjs ~4.11.0
 const DEFAULT_VERSIONS = Object.freeze({
@@ -277,7 +312,16 @@ const state = {
 	UpscalerCtor: null,
 	sources: null, // { tfjs, upscaler } URLs actually loaded
 	setupPromise: null, // serializes concurrent setups
-	config: { log: false, stopWhenFails: true }, // updated by every setup
+	// updated by every setup
+	config: {
+		log: false,
+		stopWhenFails: true,
+		autoConfig: false,
+		maxOutputPixels: null,
+		targetTileMs: 100,
+	},
+	probe: null, // { capabilities, probedAt, benchmarks: Map<model key, entry> }
+	modelSpecs: new Map(), // model key -> spec (for loaded models)
 	definitions: new Map(), // model key -> { definition, url } (UMD script already run)
 	upscalers: new Map(), // model key -> Promise<Upscaler> (shared by preloads and renders)
 	loadedModels: new Set(), // model keys whose weights are loaded
@@ -357,7 +401,7 @@ function applyLogFlagEarly(message) {
 	if (message.action === "setup" && typeof message.log === "boolean") {
 		state.config.log = message.log;
 	} else if (
-		message.action === "render" &&
+		(message.action === "render" || message.action === "probe") &&
 		!state.ready &&
 		message.setup &&
 		typeof message.setup.log === "boolean"
@@ -660,14 +704,28 @@ function ensureSetup(params) {
 }
 
 /** Validates the configuration params (log, stopWhenFails): only the given ones. */
+const CONFIG_VALIDATORS = Object.freeze({
+	log: [(v) => typeof v === "boolean", "a boolean"],
+	stopWhenFails: [(v) => typeof v === "boolean", "a boolean"],
+	autoConfig: [(v) => typeof v === "boolean", "a boolean"],
+	maxOutputPixels: [
+		(v) => v === null || (Number.isInteger(v) && v > 0),
+		"a positive integer or null",
+	],
+	targetTileMs: [
+		(v) => typeof v === "number" && Number.isFinite(v) && v > 0,
+		"a positive number",
+	],
+});
+
 function normalizeConfig(params) {
 	const config = {};
-	for (const key of ["log", "stopWhenFails"]) {
+	for (const [key, [isValid, expected]] of Object.entries(CONFIG_VALIDATORS)) {
 		if (params[key] === undefined) continue;
-		if (typeof params[key] !== "boolean") {
+		if (!isValid(params[key])) {
 			throw new OrchestratorError(
 				"INVALID_PARAMS",
-				`${key} must be a boolean`,
+				`${key} must be ${expected}`,
 				{
 					param: key,
 				},
@@ -766,34 +824,33 @@ function normalizeModelSpec(model, modelVersion, path, index, param) {
 	return fail(`${path}.model must be a string or { urls, global }`);
 }
 
-/** Validates setup.preloadModels; returns unique model specs ([] when empty/null). */
-function normalizePreloadModels(value) {
-	if (value === undefined || value === null) return [];
+/** Validates a list of models (preloadModels, probe.models); returns unique specs. */
+function normalizeModelList(value, param) {
 	if (!Array.isArray(value)) {
 		throw new OrchestratorError(
 			"INVALID_PARAMS",
-			"preloadModels must be an array of model names, { model, modelVersion } or { urls, global }",
-			{ param: "preloadModels" },
+			`${param} must be an array of model names, { model, modelVersion } or { urls, global }`,
+			{ param },
 		);
 	}
 	const specs = value.map((entry, i) => {
-		const path = `preloadModels[${i}]`;
+		const path = `${param}[${i}]`;
 		const isWrapper =
 			entry &&
 			typeof entry === "object" &&
 			!Array.isArray(entry) &&
 			"model" in entry;
 		return isWrapper
-			? normalizeModelSpec(
-					entry.model,
-					entry.modelVersion,
-					path,
-					i,
-					"preloadModels",
-				)
-			: normalizeModelSpec(entry, undefined, path, i, "preloadModels");
+			? normalizeModelSpec(entry.model, entry.modelVersion, path, i, param)
+			: normalizeModelSpec(entry, undefined, path, i, param);
 	});
 	return [...new Map(specs.map((spec) => [spec.key, spec])).values()];
+}
+
+/** Validates setup.preloadModels ([] when empty/null). */
+function normalizePreloadModels(value) {
+	if (value === undefined || value === null) return [];
+	return normalizeModelList(value, "preloadModels");
 }
 
 /** Validates a single operation and fills in the defaults. */
@@ -838,6 +895,9 @@ function normalizeOperation(raw, index) {
 		model: modelSpec,
 		patchSize: op.patchSize,
 		padding: op.padding,
+		// autoConfig fills only what the caller did not set
+		patchSizeGiven: raw.patchSize !== undefined,
+		paddingGiven: raw.padding !== undefined,
 	};
 }
 
@@ -850,6 +910,8 @@ function normalizeRenderParams(params) {
 		outputQuality,
 		reportProgress = false,
 		stopWhenFails,
+		autoConfig,
+		maxOutputPixels,
 		setup = {},
 	} = params;
 
@@ -900,6 +962,26 @@ function normalizeRenderParams(params) {
 			{ param: "stopWhenFails" },
 		);
 	}
+	if (autoConfig !== undefined && typeof autoConfig !== "boolean") {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"autoConfig must be a boolean",
+			{
+				param: "autoConfig",
+			},
+		);
+	}
+	if (
+		maxOutputPixels !== undefined &&
+		maxOutputPixels !== null &&
+		!(Number.isInteger(maxOutputPixels) && maxOutputPixels > 0)
+	) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"maxOutputPixels must be a positive integer or null",
+			{ param: "maxOutputPixels" },
+		);
+	}
 	if (setup === null || typeof setup !== "object" || Array.isArray(setup)) {
 		throw new OrchestratorError(
 			"INVALID_PARAMS",
@@ -915,6 +997,8 @@ function normalizeRenderParams(params) {
 		outputQuality,
 		reportProgress,
 		stopWhenFails,
+		autoConfig,
+		maxOutputPixels,
 		setup,
 	};
 }
@@ -1019,6 +1103,7 @@ function getUpscaler(modelSpec) {
 	if (!pending) {
 		pending = createUpscaler(modelSpec);
 		state.upscalers.set(modelSpec.key, pending);
+		state.modelSpecs.set(modelSpec.key, modelSpec);
 		pending.catch(() => {
 			if (state.upscalers.get(modelSpec.key) === pending) {
 				state.upscalers.delete(modelSpec.key);
@@ -1191,6 +1276,16 @@ async function doRender(opts, requestId, setupMs) {
 		}
 	}
 
+	// Auto configuration (patchSize/padding) and output limit, before any processing
+	const autoInfo =
+		(opts.autoConfig ?? state.config.autoConfig)
+			? await applyAutoConfig(opts.operations, loads)
+			: undefined;
+	const limit = resolveOutputLimit(opts, autoInfo);
+	const outputLimit = limit
+		? checkOutputSize(imageData, opts.operations, loads, limit)
+		: undefined;
+
 	let current;
 	try {
 		current = tf.browser.fromPixels(imageData, 3); // int32 [h, w, 3], 0..255
@@ -1209,6 +1304,12 @@ async function doRender(opts, requestId, setupMs) {
 			const label = op.model.label;
 			const inputSize = { width: current.shape[1], height: current.shape[0] };
 			const ts = performance.now();
+			const tiling = {
+				patchSize: op.patchSize,
+				padding: op.patchSize === null ? null : op.padding,
+				...(op.auto ? { auto: true } : {}),
+				...(op.autoError ? { autoError: op.autoError } : {}),
+			};
 			const fail = (info, cause) => {
 				if (info.reason || stopWhenFails) {
 					throw stopError(info, i, label, steps, total, cause);
@@ -1217,6 +1318,7 @@ async function doRender(opts, requestId, setupMs) {
 					index: i,
 					model: label,
 					status: "failed",
+					...tiling,
 					inputSize,
 					error: { code: info.code, message: info.message },
 					ms: Math.round(performance.now() - ts),
@@ -1268,6 +1370,7 @@ async function doRender(opts, requestId, setupMs) {
 				index: i,
 				model: label,
 				status: "done",
+				...tiling,
 				inputSize,
 				outputSize: {
 					width: current.shape[current.rank - 2],
@@ -1316,6 +1419,8 @@ async function doRender(opts, requestId, setupMs) {
 			steps,
 			failedSteps,
 			partial: failedSteps > 0,
+			...(autoInfo ? { autoConfig: autoInfo } : {}),
+			...(outputLimit ? { outputLimit } : {}),
 			setupMs,
 			totalMs: Math.round(performance.now() - t0) + setupMs,
 		});
@@ -1325,11 +1430,11 @@ async function doRender(opts, requestId, setupMs) {
 }
 
 /**
- * Implicit setup for a render sent before any 'setup': waits for the shared setup,
+ * Implicit setup for a render or probe sent before any 'setup': waits for the shared setup,
  * reports it as a 'setup' phase progress message and tags failures with phase 'setup'.
  * @returns {Promise<number>} setup duration in ms
  */
-async function setupForRender(setupParams, requestId) {
+async function setupForRequest(action, setupParams, requestId) {
 	const ts = performance.now();
 	let result;
 	try {
@@ -1343,7 +1448,7 @@ async function setupForRender(setupParams, requestId) {
 		);
 	}
 	const setupMs = Math.round(performance.now() - ts);
-	reply("render", requestId, {
+	reply(action, requestId, {
 		status: "progress",
 		phase: "setup",
 		...result,
@@ -1357,14 +1462,431 @@ async function handleRender(params, requestId) {
 	const opts = normalizeRenderParams(params);
 	assertImageEnv();
 	// Setup on demand: done once, shared by concurrent renders
-	const setupMs = state.ready ? 0 : await setupForRender(opts.setup, requestId);
+	const setupMs = state.ready
+		? 0
+		: await setupForRequest("render", opts.setup, requestId);
 	// Queue: one render at a time; a failed render does not block the next ones
 	const job = state.renderQueue.then(() => doRender(opts, requestId, setupMs));
 	state.renderQueue = job.catch(() => {});
 	await job;
 }
 
-const HANDLERS = Object.freeze({ setup: handleSetup, render: handleRender });
+// ─── Probe: device capabilities, benchmarks, recommendations ────────────────
+
+const BENCHMARK_TILE = 64;
+const PATCH_CANDIDATES = [64, 128, 192, 256];
+
+/**
+ * Heuristic limits per device tier (to be calibrated on real devices).
+ * gpu-high: >= 8 GB device memory and a large max texture (or a large WebGPU buffer).
+ */
+const MAX_OUTPUT_PIXELS_BY_TIER = Object.freeze({
+	cpu: 2_000_000,
+	"gpu-low": 8_000_000,
+	"gpu-high": 33_000_000,
+});
+
+/** Reads a tfjs environment flag without throwing (flags exist only for loaded backends). */
+function readTfFlag(name, kind) {
+	try {
+		const env = self.tf.env();
+		return kind === "bool" ? env.getBool(name) : env.getNumber(name);
+	} catch (_) {
+		return null;
+	}
+}
+
+/** Renderer string of the GPU, when the browser exposes it (may be masked). */
+function readGpuRenderer() {
+	try {
+		if (typeof OffscreenCanvas === "undefined") return null;
+		const canvas = new OffscreenCanvas(1, 1);
+		const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+		if (!gl) return null;
+		const ext = gl.getExtension("WEBGL_debug_renderer_info");
+		const renderer = ext
+			? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)
+			: gl.getParameter(gl.RENDERER);
+		gl.getExtension("WEBGL_lose_context")?.loseContext(); // release this probe context only
+		return renderer || null;
+	} catch (_) {
+		return null;
+	}
+}
+
+async function readWebGpu() {
+	try {
+		const gpu = self.navigator?.gpu;
+		if (!gpu) return null;
+		const adapter = await gpu.requestAdapter();
+		if (!adapter) return { available: false };
+		const info = adapter.info ?? (await adapter.requestAdapterInfo?.()) ?? {};
+		return {
+			available: true,
+			adapter: {
+				vendor: info.vendor || null,
+				architecture: info.architecture || null,
+				device: info.device || null,
+				description: info.description || null,
+			},
+			limits: {
+				maxBufferSize: adapter.limits?.maxBufferSize ?? null,
+				maxStorageBufferBindingSize:
+					adapter.limits?.maxStorageBufferBindingSize ?? null,
+			},
+		};
+	} catch (_) {
+		return null;
+	}
+}
+
+async function collectCapabilities() {
+	const tf = self.tf;
+	try {
+		await tf.ready();
+	} catch (_) {
+		// the backend name below tells what is available
+	}
+	const backend = typeof tf.getBackend === "function" ? tf.getBackend() : null;
+	return {
+		backend,
+		webgl:
+			backend === "webgl"
+				? {
+						version: readTfFlag("WEBGL_VERSION"),
+						maxTextureSize: readTfFlag("WEBGL_MAX_TEXTURE_SIZE"),
+						float32Render: readTfFlag("WEBGL_RENDER_FLOAT32_ENABLED", "bool"),
+					}
+				: null,
+		webgpu: await readWebGpu(),
+		hardwareConcurrency: self.navigator?.hardwareConcurrency ?? null,
+		deviceMemory: self.navigator?.deviceMemory ?? null,
+		gpuRenderer: readGpuRenderer(),
+	};
+}
+
+/** Collects the capabilities once (or again with refresh); benchmarks are kept per model. */
+async function ensureProbe(refresh = false) {
+	if (state.probe && !refresh) return false;
+	state.probe = {
+		capabilities: await collectCapabilities(),
+		probedAt: new Date().toISOString(),
+		benchmarks: new Map(),
+	};
+	return true;
+}
+
+/**
+ * Times one 64×64 tile with the model. The first run includes shader compilation,
+ * so the second one is measured; `data()` waits for the GPU to finish.
+ * Never throws: failures are stored in the benchmark entry.
+ */
+async function measureModel(spec) {
+	const tf = self.tf;
+	const entry = { model: spec.label, key: spec.key, tileSize: BENCHMARK_TILE };
+	let input;
+	try {
+		const upscaler = await getUpscaler(spec);
+		const run =
+			typeof upscaler.execute === "function"
+				? upscaler.execute
+				: upscaler.upscale;
+		input = tf.randomUniform(
+			[BENCHMARK_TILE, BENCHMARK_TILE, 3],
+			0,
+			256,
+			"int32",
+		);
+		const times = [];
+		for (let k = 0; k < 2; k++) {
+			const ts = performance.now();
+			const out = await run.call(upscaler, input, { output: "tensor" });
+			await out?.data?.();
+			out?.dispose?.();
+			times.push(performance.now() - ts);
+		}
+		entry.firstRunMs = Math.round(times[0]);
+		entry.msPerTile = Math.max(1, Math.round(times[1]));
+	} catch (err) {
+		const info = analyzeError(err, "BENCHMARK_FAILED");
+		entry.error = {
+			code: info.code,
+			message: info.message,
+			...unrecoverableDetails(info.reason),
+		};
+	} finally {
+		input?.dispose?.();
+	}
+	entry.measuredAt = new Date().toISOString();
+	state.probe.benchmarks.set(spec.key, entry);
+	return entry;
+}
+
+function deviceTier(capabilities) {
+	if (capabilities.backend !== "webgl" && capabilities.backend !== "webgpu") {
+		return "cpu";
+	}
+	const memory = capabilities.deviceMemory ?? 4; // unknown: be prudent
+	const bigTexture = (capabilities.webgl?.maxTextureSize ?? 0) >= 16384;
+	const bigBuffer =
+		(capabilities.webgpu?.limits?.maxBufferSize ?? 0) >= 2 ** 30;
+	return memory >= 8 && (bigTexture || bigBuffer) ? "gpu-high" : "gpu-low";
+}
+
+function estimateMaxOutputPixels(capabilities, tier) {
+	const byTier = MAX_OUTPUT_PIXELS_BY_TIER[tier];
+	const texture = capabilities.webgl?.maxTextureSize;
+	return texture ? Math.min(byTier, texture * texture) : byTier;
+}
+
+function paddingFor(patchSize) {
+	return Math.min(
+		Math.max(2, Math.round(patchSize / 16)),
+		Math.ceil(patchSize / 2) - 1,
+	);
+}
+
+/** Largest patch size whose estimated time (proportional to the tile area) fits the target. */
+function recommendTiling(msPerTile, targetTileMs) {
+	let patchSize = PATCH_CANDIDATES[0];
+	for (const candidate of PATCH_CANDIDATES) {
+		if (msPerTile * (candidate / BENCHMARK_TILE) ** 2 <= targetTileMs) {
+			patchSize = candidate;
+		}
+	}
+	return {
+		patchSize,
+		padding: paddingFor(patchSize),
+		estimatedTileMs: Math.round(msPerTile * (patchSize / BENCHMARK_TILE) ** 2),
+	};
+}
+
+function discouragedModels(tier, benchmarks, targetTileMs) {
+	const list = [];
+	for (const name of Object.keys(MODEL_REGISTRY)) {
+		if (tier === "cpu" && name.startsWith("Maxim")) {
+			list.push({
+				model: name,
+				reason: "unquantized MAXIM model: too slow without a GPU",
+			});
+		} else if (tier === "cpu" && name.startsWith("ESRGANThick")) {
+			list.push({
+				model: name,
+				reason: "thick ESRGAN model: too slow without a GPU",
+			});
+		} else if (tier !== "gpu-high" && /8x$/.test(name)) {
+			list.push({
+				model: name,
+				reason: "8× output needs a lot of memory on this device",
+			});
+		}
+	}
+	for (const bench of benchmarks) {
+		if (
+			bench.msPerTile > targetTileMs &&
+			!list.some((d) => d.model === bench.model)
+		) {
+			list.push({
+				model: bench.model,
+				reason: `slow on this device: ~${bench.msPerTile} ms per ${BENCHMARK_TILE} px tile (target ${targetTileMs} ms)`,
+			});
+		}
+	}
+	return list;
+}
+
+function computeRecommendations() {
+	const { capabilities, benchmarks } = state.probe;
+	const target = state.config.targetTileMs;
+	const tier = deviceTier(capabilities);
+	const measured = [...benchmarks.values()].filter((b) => !b.error);
+	const models = {};
+	for (const bench of measured) {
+		models[bench.model] = recommendTiling(bench.msPerTile, target);
+	}
+	return {
+		tier,
+		maxOutputPixels: estimateMaxOutputPixels(capabilities, tier),
+		targetTileMs: target,
+		models,
+		discouraged: discouragedModels(tier, measured, target),
+	};
+}
+
+function buildReport(fromCache) {
+	const { capabilities, benchmarks, probedAt } = state.probe;
+	return {
+		capabilities,
+		benchmarks: Object.fromEntries(
+			[...benchmarks.values()].map((bench) => [bench.model, bench]),
+		),
+		recommendations: computeRecommendations(),
+		probedAt,
+		fromCache,
+	};
+}
+
+/** Benchmark targets when probe.models is omitted: loaded models, else ESRGANSlim2x. */
+function defaultBenchmarkSpecs() {
+	const loaded = [...state.loadedModels]
+		.map((key) => state.modelSpecs.get(key))
+		.filter(Boolean);
+	return loaded.length > 0
+		? loaded
+		: [normalizeModelSpec("ESRGANSlim2x", undefined, "models[0]", 0, "models")];
+}
+
+function normalizeProbeParams(params) {
+	const { benchmark = false, refresh = false, models, setup = {} } = params;
+	for (const [key, value] of [
+		["benchmark", benchmark],
+		["refresh", refresh],
+	]) {
+		if (typeof value !== "boolean") {
+			throw new OrchestratorError(
+				"INVALID_PARAMS",
+				`${key} must be a boolean`,
+				{
+					param: key,
+				},
+			);
+		}
+	}
+	if (setup === null || typeof setup !== "object" || Array.isArray(setup)) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"setup must be an object with the same params as action 'setup'",
+			{ param: "setup" },
+		);
+	}
+	const specs =
+		models === undefined || models === null
+			? null
+			: normalizeModelList(models, "models");
+	return { benchmark, refresh, models: specs, setup };
+}
+
+async function runProbe(opts) {
+	let computed = await ensureProbe(opts.refresh);
+	if (opts.benchmark) {
+		for (const spec of opts.models ?? defaultBenchmarkSpecs()) {
+			if (opts.refresh || !state.probe.benchmarks.has(spec.key)) {
+				await measureModel(spec);
+				computed = true;
+			}
+		}
+	}
+	return buildReport(!computed);
+}
+
+async function handleProbe(params, requestId) {
+	const opts = normalizeProbeParams(params);
+	const setupMs = state.ready
+		? 0
+		: await setupForRequest("probe", opts.setup, requestId);
+	// In the render queue: benchmarks must not overlap renders on the GPU
+	const job = state.renderQueue.then(() => runProbe(opts));
+	state.renderQueue = job.catch(() => {});
+	const report = await job;
+	reply("probe", requestId, { status: "success", ...report, setupMs });
+}
+
+// ─── Auto configuration and output limit ────────────────────────────────────
+
+/**
+ * Fills patchSize/padding of the operations that did not set them, from the
+ * benchmark of their model (measured now if missing). Never changes the model.
+ */
+async function applyAutoConfig(operations, loads) {
+	const probeFromCache = !(await ensureProbe(false));
+	const benchmarked = [];
+	for (let i = 0; i < operations.length; i++) {
+		const op = operations[i];
+		if (loads[i].status !== "fulfilled") continue;
+		if (op.patchSizeGiven && (op.paddingGiven || op.patchSize === null))
+			continue;
+		let bench = state.probe.benchmarks.get(op.model.key);
+		if (!bench) {
+			bench = await measureModel(op.model);
+			benchmarked.push(op.model.label);
+		}
+		if (bench.error) {
+			op.autoError = bench.error.message;
+			continue;
+		}
+		const rec = recommendTiling(bench.msPerTile, state.config.targetTileMs);
+		if (!op.patchSizeGiven) op.patchSize = rec.patchSize;
+		if (!op.paddingGiven) op.padding = paddingFor(op.patchSize);
+		while (op.padding * 2 >= op.patchSize) op.patchSize += BENCHMARK_TILE;
+		op.auto = true;
+	}
+	const rec = computeRecommendations();
+	return {
+		tier: rec.tier,
+		maxOutputPixels: rec.maxOutputPixels,
+		targetTileMs: rec.targetTileMs,
+		probeFromCache,
+		benchmarked,
+	};
+}
+
+/** Limit precedence: render param (null disables) > setup config > auto estimate. */
+function resolveOutputLimit(opts, autoInfo) {
+	if (opts.maxOutputPixels === null) return null;
+	if (opts.maxOutputPixels !== undefined) {
+		return { maxOutputPixels: opts.maxOutputPixels, source: "render" };
+	}
+	if (state.config.maxOutputPixels) {
+		return { maxOutputPixels: state.config.maxOutputPixels, source: "setup" };
+	}
+	if (autoInfo)
+		return { maxOutputPixels: autoInfo.maxOutputPixels, source: "auto" };
+	return null;
+}
+
+/** Scale factor of an operation: registry, else model definition; null if unknown. */
+function predictScale(op, load) {
+	if (load.status !== "fulfilled") return 1; // skipped operation
+	if (!op.model.key.startsWith("custom:")) {
+		const registered = MODEL_REGISTRY[op.model.label]?.scale;
+		if (registered) return registered;
+	}
+	const scale = state.definitions.get(op.model.key)?.definition?.scale;
+	return typeof scale === "number" && scale > 0 ? scale : null;
+}
+
+/** Throws OUTPUT_TOO_LARGE before any processing when the limit would be exceeded. */
+function checkOutputSize(imageData, operations, loads, limit) {
+	let factor = 1;
+	for (let i = 0; i < operations.length; i++) {
+		const scale = predictScale(operations[i], loads[i]);
+		if (scale === null) {
+			return {
+				...limit,
+				checked: false,
+				reason: `unknown scale factor for model ${operations[i].model.label}`,
+			};
+		}
+		factor *= scale;
+	}
+	const width = imageData.width * factor;
+	const height = imageData.height * factor;
+	const pixels = width * height;
+	if (pixels > limit.maxOutputPixels) {
+		throw new OrchestratorError(
+			"OUTPUT_TOO_LARGE",
+			`The output would be ${width}×${height} (${pixels} pixels), over the limit of ${limit.maxOutputPixels} pixels (${limit.source}): no operation was executed`,
+			{ width, height, pixels, ...limit },
+		);
+	}
+	return { ...limit, checked: true, expected: { width, height, pixels } };
+}
+
+const HANDLERS = Object.freeze({
+	setup: handleSetup,
+	render: handleRender,
+	probe: handleProbe,
+});
 
 // ─── Dispatcher ─────────────────────────────────────────────────────────────
 

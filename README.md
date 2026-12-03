@@ -11,6 +11,7 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
 - Renders serialized in a queue, optional progress messages
 - Stop or continue when an operation fails; GPU out-of-memory and similar unrecoverable errors always stop
 - Optional console logging of every message, with images replaced by a short description
+- Device probe (capabilities and per-model benchmarks) with recommendations, optional automatic `patchSize`/`padding` and output size limit
 - Structured errors with code and diagnosis (network/CORS, HTTP, script)
 
 ## Contents
@@ -23,7 +24,9 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
   - [`render` — parameters](#render--parameters)
     - [`operation` object](#operation-object)
     - [Render without setup](#render-without-setup)
+  - [`probe` — parameters](#probe--parameters)
 - [Models](#models)
+- [Auto configuration and output limit](#auto-configuration-and-output-limit)
 - [Failure handling](#failure-handling)
 - [Logging](#logging)
 - [Error codes](#error-codes)
@@ -41,6 +44,9 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
   - [Render from a user file, Blob output as WebP](#render-from-a-user-file-blob-output-as-webp)
   - [Render with a progress bar](#render-with-a-progress-bar)
   - [Custom UMD model](#custom-umd-model)
+  - [Probe the device](#probe-the-device)
+  - [Render with automatic configuration](#render-with-automatic-configuration)
+  - [Output size limit](#output-size-limit)
   - [Continue when an operation fails](#continue-when-an-operation-fails)
   - [Error handling](#error-handling)
 - [Notes](#notes)
@@ -63,7 +69,7 @@ Every message sent with `postMessage` is an object with an `action` property.
 **Request**
 
 ```js
-{ action: 'setup' | 'render', requestId?: any, ...params }
+{ action: 'setup' | 'render' | 'probe', requestId?: any, ...params }
 ```
 
 **Response**
@@ -80,8 +86,9 @@ Every message sent with `postMessage` is an object with an `action` property.
 
 | action   | Description | Prerequisites |
 |----------|-------------|---------------|
-| `setup`  | Loads TensorFlow.js and UpscalerJS, applies the configuration (`log`, `stopWhenFails`) and preloads models (`preloadModels`). Can be sent more than once: the libraries are loaded only the first time (`alreadyLoaded: true` afterwards), while configuration and preloading are processed every time. Optional: useful to preload libraries and models (e.g. at page load) so the first render is faster. | — |
+| `setup`  | Loads TensorFlow.js and UpscalerJS, applies the configuration (`log`, `stopWhenFails`, `autoConfig`, `maxOutputPixels`, `targetTileMs`) and preloads models (`preloadModels`). Can be sent more than once: the libraries are loaded only the first time (`alreadyLoaded: true` afterwards), while configuration and preloading are processed every time. Optional: useful to preload libraries and models (e.g. at page load) so the first render is faster. | — |
 | `render` | Applies the `operations` to the image in order and returns the result. If the setup has not been done yet, it runs it first (see [Render without setup](#render-without-setup)). | — |
+| `probe`  | Inspects the device (capabilities, optional per-model benchmark) and returns a report with recommendations, kept in cache. Runs the setup first if needed. See [`probe` — parameters](#probe--parameters). | — |
 
 Any other `action` value returns `INVALID_ACTION`; a message without `action` returns `MISSING_ACTION`.
 
@@ -98,6 +105,9 @@ All optional. They fall into three groups that behave differently when `setup` i
 | `tfjsVersion` | loading | `string` | `'4.11.0'` | npm version, range or tag for the TensorFlow.js CDN URLs. |
 | `log` | configuration | `boolean` | `false` | Logs every received and sent message to the console (see [Logging](#logging)). |
 | `stopWhenFails` | configuration | `boolean` | `true` | `true`: a failed operation ends the render. `false`: the failed operation is skipped and the next one continues. Can be overridden per render. See [Failure handling](#failure-handling). |
+| `autoConfig` | configuration | `boolean` | `false` | Renders fill the `patchSize`/`padding` they do not set from the probe benchmarks and apply the estimated output limit. Can be overridden per render. See [Auto configuration and output limit](#auto-configuration-and-output-limit). |
+| `maxOutputPixels` | configuration | `number \| null` | `null` | Explicit limit on the output size (width × height); always applied. `null` = no explicit limit. Can be overridden per render. |
+| `targetTileMs` | configuration | `number` | `100` | Target time per tile used to recommend `patchSize`. |
 | `preloadModels` | preload | `(string \| object)[]` | — | Models to load and cache before answering: registered names, `{ model, modelVersion }` or custom `{ urls, global }`. Empty or `null`: models are loaded on demand by the renders that use them. |
 
 - **Loading** parameters are used only by the first successful setup and ignored afterwards.
@@ -137,7 +147,9 @@ Preloading downloads the model script **and its weights**. A render waits for th
 | `outputQuality` | `number` | | — | `0`…`1`, only for `image/jpeg` and `image/webp` |
 | `reportProgress` | `boolean` | | `false` | Sends intermediate messages with `status: 'progress'` and `phase: 'render'` (only for operations with `patchSize`) |
 | `stopWhenFails` | `boolean` | | setup configuration (`true`) | Overrides `stopWhenFails` for this render only. See [Failure handling](#failure-handling). |
-| `setup` | `object` | | `{}` | Same parameters as the [`setup` action](#setup--parameters), including `log`, `stopWhenFails` and `preloadModels`. Used only if the setup has not been done yet, ignored otherwise. Validated before any download. |
+| `autoConfig` | `boolean` | | setup configuration (`false`) | Overrides `autoConfig` for this render only. |
+| `maxOutputPixels` | `number \| null` | | — | Output limit for this render only; overrides the setup value and the estimate. `null` disables any limit for this render. |
+| `setup` | `object` | | `{}` | Same parameters as the [`setup` action](#setup--parameters), including `log`, `stopWhenFails`, `autoConfig`, `maxOutputPixels` and `preloadModels`. Used only if the setup has not been done yet, ignored otherwise. Validated before any download. |
 
 #### `operation` object
 
@@ -158,9 +170,11 @@ Omitted properties take their default, so `{}` is equivalent to `{ model: 'ESRGA
 | `width`, `height` | final size in pixels |
 | `mimeType` | actual MIME type of the produced image |
 | `bytes` | size in bytes of the encoded image (same as `Blob.size`). With `outputFormat: 'dataURL'` it is the size of the image file, not of the data URL string, which is about 4/3 larger because of the base64 encoding |
-| `steps` | `[{ index, model, status, inputSize: {width,height}, outputSize?: {width,height}, error?: {code,message}, ms }]`; `status` is `'done'` or `'failed'` (`error` only on failed steps) |
+| `steps` | `[{ index, model, status, patchSize, padding, auto?, inputSize: {width,height}, outputSize?: {width,height}, error?: {code,message}, ms }]`; `status` is `'done'` or `'failed'` (`error` only on failed steps); `patchSize`/`padding` are the values actually used, `auto: true` when `autoConfig` filled at least one of them |
 | `failedSteps` | number of failed operations; can be > 0 only with `stopWhenFails: false` |
 | `partial` | `true` when `failedSteps > 0`: the image is the result of the operations that succeeded |
+| `autoConfig` | only when `autoConfig` is active: `{ tier, maxOutputPixels, targetTileMs, probeFromCache, benchmarked }` (`benchmarked`: models measured during this render) |
+| `outputLimit` | only when a limit applies: `{ maxOutputPixels, source, checked, expected?, reason? }`; `source` is `'render'`, `'setup'` or `'auto'`; `checked: false` with a `reason` when a scale factor is unknown |
 | `setupMs` | duration of the implicit setup; `0` if the setup was already done |
 | `totalMs` | total duration, including setup, decoding and encoding |
 
@@ -190,6 +204,32 @@ A `render` can be the first message sent to the worker:
 
 Concurrent renders sent before the setup completes share a single setup: the libraries are downloaded once, and each render receives its own `phase: 'setup'` message.
 
+### `probe` — parameters
+
+All optional.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `benchmark` | `boolean` | `false` | Times one 64×64 tile for each model in `models` (downloads the models if needed). Without it the report contains only the capabilities. |
+| `models` | `(string \| object)[]` | loaded models, else `['ESRGANSlim2x']` | Models to benchmark, in the same forms as `preloadModels`. |
+| `refresh` | `boolean` | `false` | Recomputes capabilities and benchmarks instead of returning the cached report. |
+| `setup` | `object` | `{}` | Parameters for an implicit setup, as for `render`. |
+
+The report is kept in the worker: later probes return it (`fromCache: true`) and add only the benchmarks still missing. Benchmarks run in the render queue, so they never overlap a render on the GPU. The first run of a model includes shader compilation, so the **second** run is measured.
+
+**Success response**
+
+| Field | Description |
+|-------|-------------|
+| `capabilities` | `{ backend, webgl, webgpu, hardwareConcurrency, deviceMemory, gpuRenderer }`: TensorFlow.js backend (`'webgl'`, `'cpu'`, …); `webgl: { version, maxTextureSize, float32Render }` (WebGL backend only); `webgpu: { available, adapter, limits }` when the browser exposes WebGPU; `deviceMemory` exists only in Chromium browsers and is approximate (max 8); `gpuRenderer` may be masked by the browser |
+| `benchmarks` | `{ [model]: { model, key, tileSize: 64, msPerTile, firstRunMs, measuredAt } }`, or `error: { code, message }` when the benchmark failed |
+| `recommendations` | `{ tier, maxOutputPixels, targetTileMs, models: { [model]: { patchSize, padding, estimatedTileMs } }, discouraged: [{ model, reason }] }` (see [Auto configuration and output limit](#auto-configuration-and-output-limit)) |
+| `probedAt` | ISO date of the capabilities collection |
+| `fromCache` | `true` when nothing was computed by this call |
+| `setupMs` | duration of the implicit setup; `0` if the setup was already done |
+
+`gpuRenderer` identifies the graphics card and is commonly used for fingerprinting: avoid sending it to a server.
+
 ## Models
 
 The name to use in `model` is the global name of the UMD build. It is also accepted with the `UpscalerJS` prefix (e.g. `'UpscalerJSMaximDeblurring'`); `'default'` is equivalent to `'DefaultUpscalerJSModel'`.
@@ -211,6 +251,35 @@ The name to use in `model` is the global name of the UMD build. It is also accep
 | Retouching | `@upscalerjs/maxim-retouching` | 0.1.0 | `MaximRetouching` | 1× |
 
 A model's script and weights are downloaded the first time an operation requests it (or when it is preloaded with `preloadModels`) and stay cached for later renders. The first render with a model that was not preloaded is therefore slower.
+
+## Auto configuration and output limit
+
+**`autoConfig`** (in `setup`, or per render) lets the worker choose what the caller did not set:
+
+- `patchSize` and/or `padding` of each operation that does not set them, from the benchmark of its model. Models without a benchmark are measured during the render (one 64×64 tile, run twice), and the result is cached;
+- the estimated output limit (`recommendations.maxOutputPixels`), unless an explicit limit is set.
+
+It **never changes the model** of an operation: what to do is the caller's choice, the device only affects how. Without `autoConfig` nothing changes: omitted values take the defaults (`patchSize: 64`, `padding: 4`). The capabilities are collected once (the cached probe is reused), and `steps[].auto` marks the operations that were configured automatically.
+
+**Output limit.** When a limit applies, the expected output size is computed from the scale factors of the operations (from the model registry, else from the model definition) after loading the models and **before any processing**: if it is exceeded, the render ends with `OUTPUT_TOO_LARGE` and nothing is executed. If a scale factor is unknown (e.g. `ESRGANLegacyPSNRSmall`, some custom models), the check is skipped and `outputLimit.reason` says why.
+
+| Limit source | Applied |
+|--------------|---------|
+| `maxOutputPixels` of the render | always; `null` disables any limit for that render |
+| `maxOutputPixels` of the setup | always, unless the render sets its own |
+| `recommendations.maxOutputPixels` | only with `autoConfig`, when no explicit limit is set |
+
+**Recommendation rules.** These are **heuristics**: the thresholds are starting values, to be calibrated on real devices.
+
+| Item | Rule |
+|------|------|
+| `tier` | `cpu` when the backend is not WebGL/WebGPU; `gpu-high` with `deviceMemory` ≥ 8 GB and a max texture ≥ 16384 (or a WebGPU buffer ≥ 1 GB); otherwise `gpu-low` (also when `deviceMemory` is unknown) |
+| `maxOutputPixels` | `cpu` 2 MP, `gpu-low` 8 MP, `gpu-high` 33 MP (about 8K), capped at max texture² |
+| `patchSize` | the largest of 64, 128, 192, 256 whose estimated time fits `targetTileMs` (time assumed proportional to the tile area: `msPerTile × (patchSize / 64)²`); 64 when even that is slower |
+| `padding` | `patchSize / 16`, at least 2 and always less than `patchSize / 2` (64 → 4, 128 → 8, 256 → 16) |
+| `discouraged` | without a GPU: MAXIM and thick ESRGAN models; except on `gpu-high`: 8× variants; any benchmarked model slower than `targetTileMs` per 64 px tile |
+
+The probe never tests memory by allocating until it fails: that could lose the GPU context or crash the tab.
 
 ## Failure handling
 
@@ -263,7 +332,7 @@ Worker logs appear in the browser console of the page (in Chrome and Firefox, in
 | `INVALID_MESSAGE` | — | The message is not an object |
 | `MISSING_ACTION` | — | `action` missing or empty |
 | `INVALID_ACTION` | — | `action` other than `setup`/`render` (`details.allowed`) |
-| `INVALID_PARAMS` | both | Missing or wrongly typed parameter, invalid URL, version or model name (`details.param`, plus `details.index` for `operations` and `preloadModels`) |
+| `INVALID_PARAMS` | all | Missing or wrongly typed parameter, invalid URL, version or model name (`details.param`, plus `details.index` for `operations` and `preloadModels`) |
 | `UNSUPPORTED_WORKER` | both | Worker created as a module |
 | `IMPORT_FAILED` | both | No source could be loaded (`details.attempts`) |
 | `UNSUPPORTED_ENV` | render | APIs missing in the worker (`OffscreenCanvas`, `createImageBitmap`, `ImageData`) |
@@ -271,12 +340,15 @@ Worker logs appear in the browser console of the page (in Chrome and Firefox, in
 | `MODEL_LOAD_FAILED` | both | Model script or weights not loaded (`details.model`, `details.stage`: `'script'` or `'weights'`, `details.attempts` for scripts). In `setup` it is reported in `preload.failed`, not as an error |
 | `RENDER_FAILED` | render | An operation failed (`details.step`, `details.model`, `details.completedSteps`, `details.skippedSteps`, `details.steps`), or all operations failed with `stopWhenFails: false` |
 | `OUTPUT_ENCODE_FAILED` | render | Error while encoding the final image |
+| `OUTPUT_TOO_LARGE` | render | The output would exceed the limit (`details.width`, `height`, `pixels`, `maxOutputPixels`, `source`); nothing was executed |
 | `WORKER_UNUSABLE` | both | The GPU context was lost earlier: terminate the worker and create a new one (`details.recreateWorker: true`) |
 | `UNEXPECTED_ERROR` | — | Unclassified error |
 
-Errors raised by the implicit setup of a `render` (`INVALID_PARAMS`, `UNSUPPORTED_WORKER`, `IMPORT_FAILED`, …) carry `details.phase: 'setup'`.
+Errors raised by the implicit setup of a `render` or `probe` (`INVALID_PARAMS`, `UNSUPPORTED_WORKER`, `IMPORT_FAILED`, …) carry `details.phase: 'setup'`.
 
 Errors caused by an unrecoverable condition (`RENDER_FAILED`, `MODEL_LOAD_FAILED`, `OUTPUT_ENCODE_FAILED`) also carry `details.unrecoverable: true`, `details.reason` and `details.recreateWorker` (see [Failure handling](#failure-handling)).
+
+A failed benchmark does not fail `probe`: the entry in `benchmarks` holds `error: { code, message }` (`BENCHMARK_FAILED`, or the code of the underlying failure).
 
 ### Load diagnosis (`details.attempts[]`)
 
@@ -461,6 +533,53 @@ await send({
 }, [bitmap]);
 ```
 
+### Probe the device
+
+```js
+const report = await send({ action: 'probe', benchmark: true, models: ['ESRGANSlim2x', 'MaximDeblurring'] });
+
+console.log(report.capabilities.backend, report.recommendations.tier);
+console.table(report.recommendations.models);       // patchSize / padding / estimatedTileMs per model
+for (const { model, reason } of report.recommendations.discouraged) {
+  console.warn(`${model}: ${reason}`);              // e.g. hide these options in the UI
+}
+
+// the worker keeps the report in memory only: store it to reuse it on the page (e.g. to decide
+// which models to offer); the worker itself does not read it back
+localStorage.setItem('upscalerProbe', JSON.stringify(report));
+```
+
+### Render with automatic configuration
+
+```js
+const result = await send({
+  action: 'render',
+  image: bitmap,
+  autoConfig: true, // or set it once with setup
+  operations: [
+    { model: 'MaximDeblurring' },                 // patchSize and padding chosen by the worker
+    { model: 'ESRGANSlim2x', patchSize: 128 }     // explicit patchSize kept, padding chosen
+  ]
+}, [bitmap]);
+
+console.table(result.steps.map(({ model, patchSize, padding, auto }) => ({ model, patchSize, padding, auto })));
+console.log(result.autoConfig, result.outputLimit);
+```
+
+### Output size limit
+
+```js
+await send({ action: 'setup', maxOutputPixels: 16_000_000 }); // 16 MP for every render
+
+try {
+  await send({ action: 'render', image: bitmap, operations: [{ model: 'ESRGANSlim4x' }] }, [bitmap]);
+} catch (err) {
+  if (err.code === 'OUTPUT_TOO_LARGE') {
+    console.warn(`would be ${err.details.width}×${err.details.height}: try a 2× model or a smaller image`);
+  }
+}
+```
+
 ### Continue when an operation fails
 
 ```js
@@ -508,6 +627,7 @@ try {
 ## Notes
 
 - **Memory**: the final size is the product of the scale factors in the chain (e.g. 1000 px with `ESRGANSlim4x` → 4000 px). 8× variants and chains of several upscalings can exhaust GPU memory: when TensorFlow.js reports it the render stops with `gpu_out_of_memory`, but a crash of the tab cannot be caught by the worker.
+- **Auto configuration** relies on heuristics and on a short benchmark: it reduces the risk of slow tiles and oversized outputs, it does not guarantee that a render fits in GPU memory.
 - **Continuing after a failure** (`stopWhenFails: false`) makes sense for errors of a single model; it never applies to unrecoverable errors, which always stop the render.
 - **Render queue**: one render at a time; a failed render does not block the next ones.
 - **MAXIM**: unquantized models, heavier and slower than ESRGAN; not yet verified with `upscaler@1.0.0-beta.19`.
