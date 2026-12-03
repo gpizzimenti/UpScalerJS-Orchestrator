@@ -14,8 +14,11 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
 - Device probe (capabilities and per-model benchmarks) with recommendations, optional automatic `patchSize`/`padding` and output size limit
 - Structured errors with code and diagnosis (network/CORS, HTTP, script)
 
+**Live demo:** [gpizzimenti.github.io/UpScalerJS-Orchestrator/demo](https://gpizzimenti.github.io/UpScalerJS-Orchestrator/demo/) — see [Demo](#demo).
+
 ## Contents
 
+- [Demo](#demo)
 - [Requirements](#requirements)
 - [Protocol](#protocol)
 - [Actions](#actions)
@@ -51,6 +54,17 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
   - [Error handling](#error-handling)
 - [Notes](#notes)
 - [Credits](#credits)
+
+## Demo
+
+The [demo page](https://gpizzimenti.github.io/UpScalerJS-Orchestrator/demo/) (source in [`demo/`](demo/)) is a test bench for the worker:
+
+- it loads `upscalerOrchestrator.ww.js` **non-minified** from this repository, so it can be debugged in the browser console, while UpscalerJS, TensorFlow.js and the models are loaded from the CDNs;
+- a toolbar selects the action and opens its panel: currently **`setup`** (versions, configuration, models to preload, with a preview of the exact message sent); `render` and `probe` are coming;
+- the *Messages* panel lists every message sent and received, with time, `requestId`, elapsed time and the JSON body (click a message to show or hide it), filters by kind, and new messages either at the bottom (*Auto-scroll*) or at the top (*Stack on top*);
+- *Recreate worker* starts a fresh worker, needed to test different loading parameters (they apply only to the first setup) or after `WORKER_UNUSABLE`.
+
+To run it locally, serve the repository root over HTTP (module scripts and workers do not run from `file://`), for example `npx serve .` or `python -m http.server`, then open `/demo/`.
 
 ## Requirements
 

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="light dark" />
+		<title>UpscalerJS-Orchestrator — demo</title>
+		<link rel="stylesheet" href="demo.css" />
+		<script type="module" src="demo.js"></script>
+	</head>
+	<body>
+		<header class="page-header">
+			<h1>UpscalerJS-Orchestrator <span class="tag">demo</span></h1>
+			<p>
+				Test page for
+				<a href="https://github.com/gpizzimenti/UpScalerJS-Orchestrator"
+					><code>upscalerOrchestrator.ww.js</code></a
+				>. The worker is loaded non-minified (debuggable in the console);
+				UpscalerJS, TensorFlow.js and the models are loaded from CDNs.
+			</p>
+		</header>
+
+		<main class="layout">
+			<section class="controls" aria-labelledby="controls-title">
+				<h2 id="controls-title" class="visually-hidden">Controls</h2>
+
+				<div class="worker-bar">
+					<p>
+						Worker:
+						<output id="worker-state" class="worker-state" data-state="none"
+							>not created</output
+						>
+					</p>
+					<button type="button" id="recreate-worker" aria-describedby="recreate-hint">
+						Recreate worker
+					</button>
+					<p id="recreate-hint" class="hint">
+						Loading parameters apply only to the first setup of a worker: recreate
+						it to test different versions, or after <code>WORKER_UNUSABLE</code>.
+					</p>
+				</div>
+
+				<fieldset class="toolbar">
+					<legend>Action</legend>
+					<div class="toolbar-options">
+						<input type="radio" id="action-setup" name="action" value="setup" checked />
+						<label for="action-setup">setup</label>
+						<input type="radio" id="action-render" name="action" value="render" disabled />
+						<label for="action-render">render <small>(coming soon)</small></label>
+						<input type="radio" id="action-probe" name="action" value="probe" disabled />
+						<label for="action-probe">probe <small>(coming soon)</small></label>
+					</div>
+				</fieldset>
+
+				<form id="panel-setup" class="panel" data-action="setup" aria-labelledby="panel-setup-title" novalidate>
+					<h2 id="panel-setup-title">setup</h2>
+
+					<fieldset>
+						<legend>Loading <small>(first setup of a worker only)</small></legend>
+						<div class="check">
+							<input type="checkbox" id="setup-useCdnFallback" checked disabled aria-describedby="cdn-hint" />
+							<label for="setup-useCdnFallback"><code>useCdnFallback</code></label>
+						</div>
+						<p id="cdn-hint" class="hint">Always on: this page loads the libraries only from CDNs.</p>
+
+						<div class="field">
+							<label for="setup-upscalerVersion"><code>upscalerVersion</code></label>
+							<input
+								type="text"
+								id="setup-upscalerVersion"
+								name="upscalerVersion"
+								placeholder="1.0.0-beta.19"
+								pattern="[0-9A-Za-z.\-+~^]{1,64}"
+								autocomplete="off"
+								autocapitalize="none"
+								autocorrect="off"
+								spellcheck="false"
+								aria-describedby="versions-hint"
+							/>
+						</div>
+						<div class="field">
+							<label for="setup-tfjsVersion"><code>tfjsVersion</code></label>
+							<input
+								type="text"
+								id="setup-tfjsVersion"
+								name="tfjsVersion"
+								placeholder="4.11.0"
+								pattern="[0-9A-Za-z.\-+~^]{1,64}"
+								autocomplete="off"
+								autocapitalize="none"
+								autocorrect="off"
+								spellcheck="false"
+								aria-describedby="versions-hint"
+							/>
+						</div>
+						<p id="versions-hint" class="hint">npm version, range or tag (e.g. <code>4.11.0</code>, <code>^4.11.0</code>, <code>latest</code>). Empty: not sent, the worker default is used.</p>
+					</fieldset>
+
+					<fieldset>
+						<legend>Configuration <small>(applied by every setup)</small></legend>
+						<div class="check">
+							<input type="checkbox" id="setup-log" name="log" />
+							<label for="setup-log"><code>log</code> — log every message to the console</label>
+						</div>
+						<div class="check">
+							<input type="checkbox" id="setup-stopWhenFails" name="stopWhenFails" checked />
+							<label for="setup-stopWhenFails"><code>stopWhenFails</code> — stop the render at the first failed operation</label>
+						</div>
+						<div class="check">
+							<input type="checkbox" id="setup-autoConfig" name="autoConfig" />
+							<label for="setup-autoConfig"><code>autoConfig</code> — choose missing patchSize/padding and the output limit</label>
+						</div>
+						<div class="field">
+							<label for="setup-maxOutputPixels"><code>maxOutputPixels</code></label>
+							<input type="number" id="setup-maxOutputPixels" name="maxOutputPixels" min="1" step="1" placeholder="no limit" aria-describedby="numbers-hint" />
+						</div>
+						<div class="field">
+							<label for="setup-targetTileMs"><code>targetTileMs</code></label>
+							<input type="number" id="setup-targetTileMs" name="targetTileMs" min="1" step="any" placeholder="100" aria-describedby="numbers-hint" />
+						</div>
+						<p id="numbers-hint" class="hint">Positive numbers. Empty: not sent, the current value is kept.</p>
+					</fieldset>
+
+					<fieldset class="models">
+						<legend><code>preloadModels</code></legend>
+						<p class="hint" id="models-hint">Selected models are loaded (script and weights) and cached before the answer. None selected: not sent.</p>
+						<div class="models-tools">
+							<button type="button" id="models-clear">Clear selection</button>
+							<output id="models-count" for="models-groups">0 selected</output>
+						</div>
+						<div id="models-groups" class="models-groups"></div>
+					</fieldset>
+
+					<details class="preview" open>
+						<summary>Message preview</summary>
+						<p class="hint">Exactly what will be sent (a <code>requestId</code> is added on send).</p>
+						<pre><code id="setup-preview"></code></pre>
+						<button type="button" class="copy" data-copy="setup-preview">Copy</button>
+					</details>
+
+					<div class="submit-row">
+						<button type="submit" class="primary" id="run-setup">Run setup</button>
+					</div>
+				</form>
+
+				<section id="panel-render" class="panel" data-action="render" aria-labelledby="panel-render-title" hidden>
+					<h2 id="panel-render-title">render</h2>
+					<p>Coming soon.</p>
+				</section>
+
+				<section id="panel-probe" class="panel" data-action="probe" aria-labelledby="panel-probe-title" hidden>
+					<h2 id="panel-probe-title">probe</h2>
+					<p>Coming soon.</p>
+				</section>
+			</section>
+
+			<section class="output" aria-labelledby="output-title">
+				<div class="output-header">
+					<h2 id="output-title">Messages</h2>
+					<div class="output-tools">
+						<fieldset class="order">
+							<legend class="visually-hidden">New messages</legend>
+							<div class="check">
+								<input type="radio" id="order-autoscroll" name="log-order" value="autoscroll" checked />
+								<label for="order-autoscroll">Auto-scroll</label>
+							</div>
+							<div class="check">
+								<input type="radio" id="order-stack" name="log-order" value="stack" />
+								<label for="order-stack">Stack on top</label>
+							</div>
+						</fieldset>
+						<button type="button" id="clear-log">Clear</button>
+					</div>
+				</div>
+				<fieldset class="filters">
+					<legend>Show</legend>
+					<div class="check">
+						<input type="checkbox" id="show-sent" value="sent" checked />
+						<label for="show-sent">sent</label>
+					</div>
+					<div class="check">
+						<input type="checkbox" id="show-progress" value="progress" checked />
+						<label for="show-progress">progress</label>
+					</div>
+					<div class="check">
+						<input type="checkbox" id="show-success" value="success" checked />
+						<label for="show-success">success</label>
+					</div>
+					<div class="check">
+						<input type="checkbox" id="show-error" value="error" checked />
+						<label for="show-error">error</label>
+					</div>
+				</fieldset>
+				<p id="status" class="status" role="status">No messages yet.</p>
+				<ol id="log" class="log" aria-labelledby="output-title"></ol>
+			</section>
+		</main>
+
+		<template id="log-entry-template">
+			<li class="entry">
+				<details>
+					<summary>
+						<span class="badge"></span>
+						<span class="meta"></span>
+					</summary>
+					<pre><code></code></pre>
+					<button type="button" class="copy">Copy JSON</button>
+				</details>
+			</li>
+		</template>
+	</body>
+</html>
