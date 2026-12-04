@@ -651,6 +651,6 @@ To run it locally, serve the repository root over HTTP (module scripts and worke
 
 ## Credits & Acknowledgments
 
-This project is built upon [UpscalerJS](https://upscalerjs.com/) ([official Github repo](https://github.com/thekevinscott/UpscalerJS)) and [TensorFlow.js](https://www.tensorflow.org/js) ([official Github repo](https://github.com/tensorflow/tfjs))...many thanks to [Kevin Scott](https://thekevinscott.com/), to all the [UpScaleJS contributors](https://github.com/thekevinscott/UpscalerJS/graphs/contributors) and to all [Tensor Flow People](https://github.com/orgs/tensorflow/people). 
+This project is built upon [UpscalerJS](https://upscalerjs.com/) ([official Github repo](https://github.com/thekevinscott/UpscalerJS)) and [TensorFlow.js](https://www.tensorflow.org/js) ([official Github repo](https://github.com/tensorflow/tfjs))...many thanks to [Kevin Scott](https://thekevinscott.com/super-resolution-with-js/), to all the [UpScaleJS contributors](https://github.com/thekevinscott/UpscalerJS/graphs/contributors) and to all [Tensor Flow People](https://github.com/orgs/tensorflow/people). 
 
 Code and documentation built with the assistance of [Claude](https://claude.ai) (Anthropic, Claude Opus 5.5, via the Claude app and Claude Code).
