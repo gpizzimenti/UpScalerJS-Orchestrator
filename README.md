@@ -110,7 +110,7 @@ All optional. They fall into three groups that behave differently when `setup` i
 | `stopWhenFails` | configuration | `boolean` | `true` | `true`: a failed operation ends the render. `false`: the failed operation is skipped and the next one continues. Can be overridden per render. See [Failure handling](#failure-handling). |
 | `autoConfig` | configuration | `boolean` | `false` | Renders fill the `patchSize`/`padding` they do not set from the probe benchmarks and apply the estimated output limit. Can be overridden per render. See [Auto configuration and output limit](#auto-configuration-and-output-limit). |
 | `maxOutputPixels` | configuration | `number \| null` | `null` | Explicit limit on the output size (width × height); always applied. `null` = no explicit limit. Can be overridden per render. |
-| `targetTileMs` | configuration | `number` | `100` | Target time per tile used to recommend `patchSize`. |
+| `targetTileMs` | configuration | `number` | `100` | Target time per tile used to recommend `patchSize` (by `autoConfig` and by default in `probe`, which can override it per request). |
 | `preloadModels` | preload | `(string \| object)[]` | — | Models to load and cache before answering: registered names, `{ model, modelVersion }` or custom `{ urls, global }`. Empty or `null`: models are loaded on demand by the renders that use them. |
 
 - **Loading** parameters are used only by the first successful setup and ignored afterwards.
@@ -216,6 +216,7 @@ All optional.
 | `benchmark` | `boolean` | `false` | Times one 64×64 tile for each model in `models` (downloads the models if needed). Without it the report contains only the capabilities. |
 | `models` | `(string \| object)[]` | loaded models, else `['ESRGANSlim2x']` | Models to benchmark, in the same forms as `preloadModels`. |
 | `refresh` | `boolean` | `false` | Recomputes capabilities and benchmarks instead of returning the cached report. |
+| `targetTileMs` | `number` | setup configuration (`100`) | Target time per tile for the recommendations of this report only (`recommendations.targetTileMs`); the configuration used by `autoConfig` does not change. Recommendations are recomputed from the cached benchmarks, so a different target never re-runs the measurements. |
 | `setup` | `object` | `{}` | Parameters for an implicit setup, as for `render`. |
 
 The report is kept in the worker: later probes return it (`fromCache: true`) and add only the benchmarks still missing. Benchmarks run in the render queue, so they never overlap a render on the GPU. The first run of a model includes shader compilation, so the **second** run is measured.
@@ -634,7 +635,10 @@ try {
 The [demo page](https://gpizzimenti.github.io/UpScalerJS-Orchestrator/demo/) (source in [`demo/`](demo/)) is a test bench for the worker:
 
 - it loads `upscalerOrchestrator.ww.js` **non-minified** from this repository, so it can be debugged in the browser console, while UpscalerJS, TensorFlow.js and the models are loaded from the CDNs;
-- a toolbar selects the action and opens its panel: currently **`setup`** (versions, configuration, models to preload, with a preview of the exact message sent); `render` and `probe` are coming;
+- a toolbar selects the action and opens its panel, each with a preview of the exact message sent:
+  - **`setup`**: versions, configuration, models to preload;
+  - **`probe`**: `benchmark`, `refresh` and `targetTileMs`, models to benchmark, and optionally the options of the setup panel as `setup` for an implicit setup;
+  - `render` is coming;
 - the *Messages* panel lists every message sent and received, with time, `requestId`, elapsed time and the JSON body (click a message to show or hide it), filters by kind, and new messages either at the bottom (*Auto-scroll*) or at the top (*Stack on top*);
 - *Recreate worker* starts a fresh worker, needed to test different loading parameters (they apply only to the first setup) or after `WORKER_UNUSABLE`.
 

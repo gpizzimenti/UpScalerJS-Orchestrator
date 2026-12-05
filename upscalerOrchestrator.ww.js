@@ -120,6 +120,8 @@
  *   models     models to benchmark (same forms as preloadModels); default: loaded models,
  *              else ['ESRGANSlim2x']
  *   refresh    boolean (default false) recompute capabilities and benchmarks
+ *   targetTileMs positive number (default: setup configuration, 100) target time per tile
+ *              for the recommendations of this report only; the configuration is unchanged
  *   setup      object (optional): params for an implicit setup
  * Success response:
  *   { status: 'success', capabilities: { backend, webgl, webgpu, hardwareConcurrency,
@@ -1695,9 +1697,9 @@ function discouragedModels(tier, benchmarks, targetTileMs) {
 	return list;
 }
 
-function computeRecommendations() {
+/** @param target target time per tile (default: the setup configuration) */
+function computeRecommendations(target = state.config.targetTileMs) {
 	const { capabilities, benchmarks } = state.probe;
-	const target = state.config.targetTileMs;
 	const tier = deviceTier(capabilities);
 	const measured = [...benchmarks.values()].filter((b) => !b.error);
 	const models = {};
@@ -1713,14 +1715,14 @@ function computeRecommendations() {
 	};
 }
 
-function buildReport(fromCache) {
+function buildReport(fromCache, targetTileMs) {
 	const { capabilities, benchmarks, probedAt } = state.probe;
 	return {
 		capabilities,
 		benchmarks: Object.fromEntries(
 			[...benchmarks.values()].map((bench) => [bench.model, bench]),
 		),
-		recommendations: computeRecommendations(),
+		recommendations: computeRecommendations(targetTileMs),
 		probedAt,
 		fromCache,
 	};
@@ -1737,7 +1739,13 @@ function defaultBenchmarkSpecs() {
 }
 
 function normalizeProbeParams(params) {
-	const { benchmark = false, refresh = false, models, setup = {} } = params;
+	const {
+		benchmark = false,
+		refresh = false,
+		models,
+		targetTileMs,
+		setup = {},
+	} = params;
 	for (const [key, value] of [
 		["benchmark", benchmark],
 		["refresh", refresh],
@@ -1752,6 +1760,20 @@ function normalizeProbeParams(params) {
 			);
 		}
 	}
+	if (
+		targetTileMs !== undefined &&
+		!(
+			typeof targetTileMs === "number" &&
+			Number.isFinite(targetTileMs) &&
+			targetTileMs > 0
+		)
+	) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"targetTileMs must be a positive number",
+			{ param: "targetTileMs" },
+		);
+	}
 	if (setup === null || typeof setup !== "object" || Array.isArray(setup)) {
 		throw new OrchestratorError(
 			"INVALID_PARAMS",
@@ -1763,7 +1785,7 @@ function normalizeProbeParams(params) {
 		models === undefined || models === null
 			? null
 			: normalizeModelList(models, "models");
-	return { benchmark, refresh, models: specs, setup };
+	return { benchmark, refresh, models: specs, targetTileMs, setup };
 }
 
 async function runProbe(opts) {
@@ -1776,7 +1798,9 @@ async function runProbe(opts) {
 			}
 		}
 	}
-	return buildReport(!computed);
+	// recommendations are recomputed from the (cached) benchmarks: a different
+	// target never re-runs the measurements
+	return buildReport(!computed, opts.targetTileMs ?? state.config.targetTileMs);
 }
 
 async function handleProbe(params, requestId) {

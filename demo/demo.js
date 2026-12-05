@@ -60,6 +60,13 @@ const ui = {
 	modelsGroups: $("#models-groups"),
 	modelsCount: $("#models-count"),
 	modelsClear: $("#models-clear"),
+	probeForm: $("#panel-probe"),
+	probePreview: $("#probe-preview"),
+	runProbe: $("#run-probe"),
+	probeModels: $("#probe-models"),
+	probeModelsGroups: $("#probe-models-groups"),
+	probeModelsCount: $("#probe-models-count"),
+	probeModelsClear: $("#probe-models-clear"),
 	log: $("#log"),
 	status: $("#status"),
 	clearLog: $("#clear-log"),
@@ -96,6 +103,7 @@ function updateWorkerState() {
 	ui.workerState.dataset.state = state;
 	ui.workerState.textContent = text;
 	ui.runSetup.disabled = app.pending.size > 0;
+	ui.runProbe.disabled = app.pending.size > 0;
 }
 
 function createWorker() {
@@ -147,6 +155,8 @@ function onWorkerMessage(data) {
 
 	addEntry(data?.status || "received", data, elapsed);
 
+	// implicit setup of a render/probe: same check as an explicit setup
+	if (data?.phase === "setup") checkModelList(data.availableModels);
 	if (data?.status === "progress") return;
 	if (info) app.pending.delete(data.requestId);
 
@@ -288,9 +298,10 @@ async function copyText(text, button) {
 	}, 1500);
 }
 
-// ─── Setup panel ─────────────────────────────────────────────────────────────
+// ─── Model pickers (setup.preloadModels, probe.models) ──────────────────────
 
-function renderModelGroups() {
+/** Checkbox groups of all models, named `inputName`; calls onChange on group toggles. */
+function renderModelGroups(container, inputName, idPrefix, onChange) {
 	for (const [title, names] of MODEL_GROUPS) {
 		const group = document.createElement("fieldset");
 		const legend = document.createElement("legend");
@@ -303,7 +314,7 @@ function renderModelGroups() {
 			const boxes = group.querySelectorAll('input[type="checkbox"]');
 			const selectAll = [...boxes].some((box) => !box.checked);
 			for (const box of boxes) box.checked = selectAll;
-			onSetupChange();
+			onChange();
 		});
 		group.append(legend, toggle);
 		for (const name of names) {
@@ -311,8 +322,8 @@ function renderModelGroups() {
 			row.className = "check";
 			const input = document.createElement("input");
 			input.type = "checkbox";
-			input.id = `model-${name}`;
-			input.name = "preloadModels";
+			input.id = `${idPrefix}-${name}`;
+			input.name = inputName;
 			input.value = name;
 			const label = document.createElement("label");
 			label.htmlFor = input.id;
@@ -320,12 +331,20 @@ function renderModelGroups() {
 			row.append(input, label);
 			group.append(row);
 		}
-		ui.modelsGroups.append(group);
+		container.append(group);
 	}
 }
 
-function updateGroupToggles() {
-	for (const group of ui.modelsGroups.querySelectorAll("fieldset")) {
+function selectedModels(container) {
+	return [...container.querySelectorAll('input[type="checkbox"]:checked')].map(
+		(input) => input.value,
+	);
+}
+
+/** Updates the counter and the "Select all / Deselect all" labels of a picker. */
+function updateModelPicker(container, countOutput) {
+	countOutput.textContent = `${selectedModels(container).length} selected`;
+	for (const group of container.querySelectorAll("fieldset")) {
 		const boxes = [...group.querySelectorAll('input[type="checkbox"]')];
 		group.querySelector(".group-toggle").textContent = boxes.every(
 			(box) => box.checked,
@@ -334,6 +353,15 @@ function updateGroupToggles() {
 			: "Select all";
 	}
 }
+
+function clearModelPicker(container, onChange) {
+	for (const box of container.querySelectorAll('input[type="checkbox"]')) {
+		box.checked = false;
+	}
+	onChange();
+}
+
+// ─── Setup panel ─────────────────────────────────────────────────────────────
 
 /** Builds the setup message from the form: empty fields are not sent. */
 function buildSetupMessage() {
@@ -353,20 +381,15 @@ function buildSetupMessage() {
 			message[name] = input.valueAsNumber;
 		}
 	}
-	const models = [
-		...ui.setupForm.querySelectorAll('input[name="preloadModels"]:checked'),
-	].map((input) => input.value);
+	const models = selectedModels(ui.modelsGroups);
 	if (models.length > 0) message.preloadModels = models;
 	return message;
 }
 
 function onSetupChange() {
 	ui.setupPreview.textContent = toDisplayJson(buildSetupMessage());
-	const selected = ui.setupForm.querySelectorAll(
-		'input[name="preloadModels"]:checked',
-	).length;
-	ui.modelsCount.textContent = `${selected} selected`;
-	updateGroupToggles();
+	updateModelPicker(ui.modelsGroups, ui.modelsCount);
+	onProbeChange(); // the probe message may embed the setup options
 }
 
 function onSetupSubmit(event) {
@@ -378,6 +401,57 @@ function onSetupSubmit(event) {
 	send(buildSetupMessage());
 }
 
+// ─── Probe panel ─────────────────────────────────────────────────────────────
+
+/** Builds the probe message; models only with benchmark, setup only if requested. */
+function buildProbeMessage() {
+	const form = ui.probeForm.elements;
+	const message = {
+		action: "probe",
+		benchmark: form.benchmark.checked,
+		refresh: form.refresh.checked,
+	};
+	const target = form.targetTileMs;
+	if (target.value !== "" && !Number.isNaN(target.valueAsNumber)) {
+		message.targetTileMs = target.valueAsNumber;
+	}
+	if (message.benchmark) {
+		const models = selectedModels(ui.probeModelsGroups);
+		if (models.length > 0) message.models = models;
+	}
+	if (form.includeSetup.checked) {
+		const { action: _action, ...setup } = buildSetupMessage();
+		message.setup = setup;
+	}
+	return message;
+}
+
+function onProbeChange() {
+	ui.probeModels.disabled = !ui.probeForm.elements.benchmark.checked;
+	ui.probePreview.textContent = toDisplayJson(buildProbeMessage());
+	updateModelPicker(ui.probeModelsGroups, ui.probeModelsCount);
+}
+
+function onProbeSubmit(event) {
+	event.preventDefault();
+	if (!ui.probeForm.checkValidity()) {
+		ui.probeForm.reportValidity();
+		return;
+	}
+	if (
+		ui.probeForm.elements.includeSetup.checked &&
+		!ui.setupForm.checkValidity()
+	) {
+		// the embedded setup options are invalid: show them in their panel
+		document.querySelector("#action-setup").checked = true;
+		showPanel("setup");
+		ui.setupForm.reportValidity();
+		setStatus("Fix the setup options before sending them with the probe.");
+		return;
+	}
+	send(buildProbeMessage());
+}
+
 // ─── Toolbar ─────────────────────────────────────────────────────────────────
 
 function showPanel(action) {
@@ -387,20 +461,28 @@ function showPanel(action) {
 // ─── Init ────────────────────────────────────────────────────────────────────
 
 function init() {
-	renderModelGroups();
+	renderModelGroups(ui.modelsGroups, "preloadModels", "model", onSetupChange);
+	renderModelGroups(
+		ui.probeModelsGroups,
+		"models",
+		"probe-model",
+		onProbeChange,
+	);
 	onSetupChange();
 
 	ui.setupForm.addEventListener("input", onSetupChange);
 	ui.setupForm.addEventListener("change", onSetupChange);
 	ui.setupForm.addEventListener("submit", onSetupSubmit);
-	ui.modelsClear.addEventListener("click", () => {
-		for (const box of ui.setupForm.querySelectorAll(
-			'input[name="preloadModels"]',
-		)) {
-			box.checked = false;
-		}
-		onSetupChange();
-	});
+	ui.modelsClear.addEventListener("click", () =>
+		clearModelPicker(ui.modelsGroups, onSetupChange),
+	);
+
+	ui.probeForm.addEventListener("input", onProbeChange);
+	ui.probeForm.addEventListener("change", onProbeChange);
+	ui.probeForm.addEventListener("submit", onProbeSubmit);
+	ui.probeModelsClear.addEventListener("click", () =>
+		clearModelPicker(ui.probeModelsGroups, onProbeChange),
+	);
 
 	for (const radio of ui.actionRadios) {
 		radio.addEventListener("change", () => showPanel(radio.value));

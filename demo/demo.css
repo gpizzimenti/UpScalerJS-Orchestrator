@@ -353,6 +353,11 @@ button.primary {
 
 /* ── Models ─────────────────────────────────────────────────────────────── */
 
+/* e.g. probe models while benchmark is off */
+fieldset:disabled {
+	opacity: 0.6;
+}
+
 .models-tools {
 	display: flex;
 	align-items: center;

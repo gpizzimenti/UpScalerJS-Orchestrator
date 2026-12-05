@@ -47,8 +47,8 @@
 						<label for="action-setup">setup</label>
 						<input type="radio" id="action-render" name="action" value="render" disabled />
 						<label for="action-render">render <small>(coming soon)</small></label>
-						<input type="radio" id="action-probe" name="action" value="probe" disabled />
-						<label for="action-probe">probe <small>(coming soon)</small></label>
+						<input type="radio" id="action-probe" name="action" value="probe" />
+						<label for="action-probe">probe</label>
 					</div>
 				</fieldset>
 
@@ -148,10 +148,56 @@
 					<p>Coming soon.</p>
 				</section>
 
-				<section id="panel-probe" class="panel" data-action="probe" aria-labelledby="panel-probe-title" hidden>
+				<form id="panel-probe" class="panel" data-action="probe" aria-labelledby="panel-probe-title" novalidate hidden>
 					<h2 id="panel-probe-title">probe</h2>
-					<p>Coming soon.</p>
-				</section>
+
+					<fieldset>
+						<legend>Options</legend>
+						<div class="check">
+							<input type="checkbox" id="probe-benchmark" name="benchmark" />
+							<label for="probe-benchmark"><code>benchmark</code> — time one 64×64 tile per model (downloads the models if needed)</label>
+						</div>
+						<div class="check">
+							<input type="checkbox" id="probe-refresh" name="refresh" />
+							<label for="probe-refresh"><code>refresh</code> — recompute capabilities and benchmarks instead of using the cached report</label>
+						</div>
+						<div class="field">
+							<label for="probe-targetTileMs"><code>targetTileMs</code></label>
+							<input type="number" id="probe-targetTileMs" name="targetTileMs" min="1" step="any" placeholder="100" aria-describedby="probe-target-hint" />
+						</div>
+						<p id="probe-target-hint" class="hint">Target time per tile for the recommendations of this report only. Empty: not sent, the setup configuration is used (100 by default).</p>
+					</fieldset>
+
+					<fieldset class="models" id="probe-models" disabled>
+						<legend><code>models</code> <small>(with <code>benchmark</code> only)</small></legend>
+						<p class="hint">Models to benchmark. None selected: not sent, the worker uses the loaded models, else <code>ESRGANSlim2x</code>.</p>
+						<div class="models-tools">
+							<button type="button" id="probe-models-clear">Clear selection</button>
+							<output id="probe-models-count" for="probe-models-groups">0 selected</output>
+						</div>
+						<div id="probe-models-groups" class="models-groups"></div>
+					</fieldset>
+
+					<fieldset>
+						<legend>Implicit setup</legend>
+						<div class="check">
+							<input type="checkbox" id="probe-include-setup" name="includeSetup" aria-describedby="probe-setup-hint" />
+							<label for="probe-include-setup">Send the options of the <em>setup</em> panel as <code>setup</code></label>
+						</div>
+						<p id="probe-setup-hint" class="hint">Used by the worker only if it has not been set up yet (e.g. right after <em>Recreate worker</em>); ignored otherwise.</p>
+					</fieldset>
+
+					<details class="preview" open>
+						<summary>Message preview</summary>
+						<p class="hint">Exactly what will be sent (a <code>requestId</code> is added on send).</p>
+						<pre><code id="probe-preview"></code></pre>
+						<button type="button" class="copy" data-copy="probe-preview">Copy</button>
+					</details>
+
+					<div class="submit-row">
+						<button type="submit" class="primary" id="run-probe">Run probe</button>
+					</div>
+				</form>
 			</section>
 
 			<section class="output" aria-labelledby="output-title">
