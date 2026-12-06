@@ -257,8 +257,17 @@ input[type="number"] {
 	padding: 0.35rem 0.5rem;
 	border: 1px solid var(--color-border);
 	border-radius: calc(var(--radius) / 2);
-	background: var(--color-bg);
+	background: var(--color-surface);
 	color: var(--color-text);
+
+	&:disabled {
+		background: var(--color-muted);
+	}
+}
+
+input[type="checkbox"] {
+	padding: 0;
+	margin: 0;
 }
 
 input:user-invalid {
@@ -343,12 +352,17 @@ button.primary {
 	gap: 0.25rem 1.25rem;
 }
 
-.toolbar-options label {
-	margin-inline-end: 0.75rem;
+.toolbar-options label,
+.filters label {
+	display: flex;
+	align-items: center;
+	flex-wrap: nowrap;
+	gap: 0.5rem;
 }
 
-.toolbar-options input:disabled + label {
+.toolbar-options label:has(input:disabled) {
 	color: var(--color-muted);
+	pointer-events: none;
 }
 
 /* ── Models ─────────────────────────────────────────────────────────────── */
@@ -397,7 +411,8 @@ pre {
 	padding: 0.75rem;
 	background: var(--color-code);
 	border-radius: calc(var(--radius) / 2);
-	overflow: auto;
+	overflow-x: auto;
+	overflow-y: visible;
 	scrollbar-width: thin;
 	min-height: fit-content;
 	white-space: pre;
@@ -441,7 +456,7 @@ pre {
 .filters {
 	display: flex;
 	flex-wrap: wrap;
-	gap: 0 1rem;
+	gap: 1rem 2rem;
 	margin: 0;
 	padding-block: 0.25rem 0.5rem;
 }
@@ -495,6 +510,10 @@ pre {
 .entry[data-status="sent"] {
 	--status-color: var(--color-sent);
 	background: var(--color-bg);
+
+	summary {
+		background: var(--color-bg);
+	}
 }
 
 .entry summary {
@@ -504,6 +523,9 @@ pre {
 	gap: 0.25rem 0.6rem;
 	cursor: pointer;
 	font-size: 0.875rem;
+	position: sticky;
+	top: 0;
+	background: var(--color-surface);
 }
 
 /* Disclosure icon: display: flex on summary hides the native marker */

@@ -43,12 +43,17 @@
 				<fieldset class="toolbar">
 					<legend>Action</legend>
 					<div class="toolbar-options">
-						<input type="radio" id="action-setup" name="action" value="setup" checked />
-						<label for="action-setup">setup</label>
-						<input type="radio" id="action-render" name="action" value="render" disabled />
-						<label for="action-render">render <small>(coming soon)</small></label>
-						<input type="radio" id="action-probe" name="action" value="probe" />
-						<label for="action-probe">probe</label>
+						<label for="action-setup">
+							<input type="radio" id="action-setup" name="action" value="setup" checked />
+							setup</label>
+						<label for="action-render">
+							<input type="radio" id="action-render" name="action" value="render" disabled />
+							render <small>(coming soon)</small>
+						</label>
+						<label for="action-probe">
+						<input type="radio" id="action-probe" name="action" value="probe" />	
+							probe
+						</label>
 					</div>
 				</fieldset>
 
@@ -225,20 +230,28 @@
 				<fieldset class="filters">
 					<legend>Show</legend>
 					<div class="check">
-						<input type="checkbox" id="show-sent" value="sent" checked />
-						<label for="show-sent">sent</label>
+						<label for="show-sent">
+							<input type="checkbox" id="show-sent" value="sent" checked />
+							sent
+						</label>
 					</div>
 					<div class="check">
-						<input type="checkbox" id="show-progress" value="progress" checked />
-						<label for="show-progress">progress</label>
+						<label for="show-progress">
+							<input type="checkbox" id="show-progress" value="progress" checked />
+							progress
+						</label>
 					</div>
 					<div class="check">
-						<input type="checkbox" id="show-success" value="success" checked />
-						<label for="show-success">success</label>
+						<label for="show-success">
+							<input type="checkbox" id="show-success" value="success" checked />
+							success
+						</label>
 					</div>
 					<div class="check">
-						<input type="checkbox" id="show-error" value="error" checked />
-						<label for="show-error">error</label>
+						<label for="show-error">
+							<input type="checkbox" id="show-error" value="error" checked />
+							error
+						</label>
 					</div>
 				</fieldset>
 				<p id="status" class="status" role="status">No messages yet.</p>
