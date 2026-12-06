@@ -35,6 +35,7 @@
  *   maxOutputPixels: positive integer | null (default null = no limit) explicit output limit,
  *                    always applied. Overridable per render.
  *   targetTileMs   : positive number (default 100) target time per tile for recommendations
+ *   persistProbe   : boolean (default true) keep the probe report in IndexedDB across sessions
  * Preload (processed by every setup):
  *   preloadModels  : array of model names | { model, modelVersion } | { urls, global }
  *                    models (script + weights) loaded and cached before answering
@@ -129,6 +130,12 @@
  *     recommendations: { tier, maxOutputPixels, targetTileMs, models: { [model]:
  *     { patchSize, padding, estimatedTileMs } }, discouraged: [{ model, reason }] },
  *     probedAt, fromCache, setupMs }
+ * Persistence (persistProbe, default true): the report is saved in IndexedDB whenever it
+ * changes (new capabilities, refresh, new benchmarks, also those measured by autoConfig);
+ * failed benchmarks are not saved. The saved report is read when the worker starts and
+ * validated on first use: discarded if older than 30 days or if the TensorFlow.js backend,
+ * its version or the GPU renderer differ. Report fields: source ('computed' | 'memory' |
+ * 'storage'), persisted, savedAt, storedReportDiscarded (reason, once), storageError.
  * Recommendations are heuristics (thresholds to be calibrated on real devices); autoConfig
  * never changes the model of an operation, only patchSize/padding and the output limit.
  *
@@ -321,6 +328,7 @@ const state = {
 		autoConfig: false,
 		maxOutputPixels: null,
 		targetTileMs: 100,
+		persistProbe: true,
 	},
 	probe: null, // { capabilities, probedAt, benchmarks: Map<model key, entry> }
 	modelSpecs: new Map(), // model key -> spec (for loaded models)
@@ -718,6 +726,7 @@ const CONFIG_VALIDATORS = Object.freeze({
 		(v) => typeof v === "number" && Number.isFinite(v) && v > 0,
 		"a positive number",
 	],
+	persistProbe: [(v) => typeof v === "boolean", "a boolean"],
 });
 
 function normalizeConfig(params) {
@@ -1475,6 +1484,121 @@ async function handleRender(params, requestId) {
 
 // ─── Probe: device capabilities, benchmarks, recommendations ────────────────
 
+// ─── Probe persistence (IndexedDB) ──────────────────────────────────────────
+
+const PROBE_STORE = Object.freeze({
+	db: "upscalerOrchestrator",
+	store: "probe",
+	key: "report",
+	schema: 1,
+	maxAgeDays: 30,
+});
+
+function openProbeStore() {
+	return new Promise((resolve, reject) => {
+		if (typeof indexedDB === "undefined") {
+			reject(new Error("IndexedDB is not available"));
+			return;
+		}
+		const request = indexedDB.open(PROBE_STORE.db, 1);
+		request.onupgradeneeded = () =>
+			request.result.createObjectStore(PROBE_STORE.store);
+		request.onsuccess = () => resolve(request.result);
+		request.onerror = () => reject(request.error);
+		request.onblocked = () => reject(new Error("IndexedDB open blocked"));
+	});
+}
+
+/** Runs one request on the store and resolves when its transaction completes. */
+async function probeStoreRequest(mode, makeRequest) {
+	const db = await openProbeStore();
+	try {
+		return await new Promise((resolve, reject) => {
+			const tx = db.transaction(PROBE_STORE.store, mode);
+			const request = makeRequest(tx.objectStore(PROBE_STORE.store));
+			tx.oncomplete = () => resolve(request.result);
+			tx.onerror = () => reject(tx.error || request.error);
+			tx.onabort = () => reject(tx.error || new Error("transaction aborted"));
+		});
+	} finally {
+		db.close();
+	}
+}
+
+/** Read once when the worker starts; null when missing or unreadable. */
+function loadStoredProbe() {
+	return probeStoreRequest("readonly", (store) =>
+		store.get(PROBE_STORE.key),
+	).catch(() => null);
+}
+
+/** Started immediately; consumed by the first ensureProbe(). */
+state.storedProbe = loadStoredProbe();
+
+/** What a saved report must still match to be reused. */
+async function currentFingerprint() {
+	const tf = self.tf;
+	try {
+		await tf.ready();
+	} catch (_) {
+		// compared as it is
+	}
+	return {
+		backend: typeof tf.getBackend === "function" ? tf.getBackend() : null,
+		tfjsVersion: tf.version?.tfjs ?? null,
+		gpuRenderer: readGpuRenderer(),
+	};
+}
+
+/** @returns {Promise<string|null>} why a saved report cannot be reused, or null */
+async function storedProbeMismatch(stored) {
+	if (stored?.schema !== PROBE_STORE.schema) return "unknown format";
+	const age = Date.now() - Date.parse(stored.savedAt);
+	if (!(age >= 0 && age <= PROBE_STORE.maxAgeDays * 86_400_000)) {
+		return `older than ${PROBE_STORE.maxAgeDays} days`;
+	}
+	const now = await currentFingerprint();
+	for (const key of ["backend", "tfjsVersion", "gpuRenderer"]) {
+		if (stored.fingerprint?.[key] !== now[key]) {
+			return `${key} changed (${stored.fingerprint?.[key]} → ${now[key]})`;
+		}
+	}
+	return null;
+}
+
+/** Saves the current report (successful benchmarks only) unless persistProbe is false. */
+async function saveProbe() {
+	const probe = state.probe;
+	if (!state.config.persistProbe) {
+		probe.persisted = false;
+		return;
+	}
+	const savedAt = new Date().toISOString();
+	const record = {
+		schema: PROBE_STORE.schema,
+		savedAt,
+		probedAt: probe.probedAt,
+		fingerprint: {
+			backend: probe.capabilities.backend,
+			tfjsVersion: self.tf?.version?.tfjs ?? null,
+			gpuRenderer: probe.capabilities.gpuRenderer,
+		},
+		capabilities: probe.capabilities,
+		benchmarks: [...probe.benchmarks.values()].filter((bench) => !bench.error),
+	};
+	try {
+		await probeStoreRequest("readwrite", (store) =>
+			store.put(record, PROBE_STORE.key),
+		);
+		probe.persisted = true;
+		probe.savedAt = savedAt;
+		delete probe.storageError;
+	} catch (err) {
+		probe.persisted = false;
+		probe.storageError = err?.message ? err.message : String(err);
+	}
+}
+
 const BENCHMARK_TILE = 64;
 const PATCH_CANDIDATES = [64, 128, 192, 256];
 
@@ -1570,10 +1694,32 @@ async function collectCapabilities() {
 /** Collects the capabilities once (or again with refresh); benchmarks are kept per model. */
 async function ensureProbe(refresh = false) {
 	if (state.probe && !refresh) return false;
+
+	// The report saved by a previous session is considered once, on first use
+	const stored = await state.storedProbe;
+	state.storedProbe = Promise.resolve(null);
+	let discarded;
+	if (stored && !refresh && state.config.persistProbe) {
+		discarded = await storedProbeMismatch(stored);
+		if (!discarded) {
+			state.probe = {
+				capabilities: stored.capabilities,
+				probedAt: stored.probedAt,
+				benchmarks: new Map(stored.benchmarks.map((b) => [b.key, b])),
+				persisted: true,
+				savedAt: stored.savedAt,
+				restored: true, // answered as source 'storage' once
+			};
+			return false;
+		}
+	}
+
 	state.probe = {
 		capabilities: await collectCapabilities(),
 		probedAt: new Date().toISOString(),
 		benchmarks: new Map(),
+		persisted: false,
+		...(discarded ? { storedReportDiscarded: discarded } : {}),
 	};
 	return true;
 }
@@ -1725,7 +1871,27 @@ function buildReport(fromCache, targetTileMs) {
 		recommendations: computeRecommendations(targetTileMs),
 		probedAt,
 		fromCache,
+		...takeStorageInfo(fromCache),
 	};
+}
+
+/** Persistence fields of a report; one-shot notes are reported once. */
+function takeStorageInfo(fromCache) {
+	const probe = state.probe;
+	let source = "computed";
+	if (fromCache) source = probe.restored ? "storage" : "memory";
+	const info = {
+		source,
+		persisted: Boolean(probe.persisted),
+		...(probe.savedAt ? { savedAt: probe.savedAt } : {}),
+		...(probe.storageError ? { storageError: probe.storageError } : {}),
+		...(probe.storedReportDiscarded
+			? { storedReportDiscarded: probe.storedReportDiscarded }
+			: {}),
+	};
+	delete probe.restored;
+	delete probe.storedReportDiscarded;
+	return info;
 }
 
 /** Benchmark targets when probe.models is omitted: loaded models, else ESRGANSlim2x. */
@@ -1798,6 +1964,7 @@ async function runProbe(opts) {
 			}
 		}
 	}
+	if (computed) await saveProbe();
 	// recommendations are recomputed from the (cached) benchmarks: a different
 	// target never re-runs the measurements
 	return buildReport(!computed, opts.targetTileMs ?? state.config.targetTileMs);
@@ -1844,6 +2011,7 @@ async function applyAutoConfig(operations, loads) {
 		while (op.padding * 2 >= op.patchSize) op.patchSize += BENCHMARK_TILE;
 		op.auto = true;
 	}
+	if (!probeFromCache || benchmarked.length > 0) await saveProbe();
 	const rec = computeRecommendations();
 	return {
 		tier: rec.tier,

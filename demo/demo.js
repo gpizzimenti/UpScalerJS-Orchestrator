@@ -372,7 +372,7 @@ function buildSetupMessage() {
 		const value = form[name].value.trim();
 		if (value) message[name] = value;
 	}
-	for (const name of ["log", "stopWhenFails", "autoConfig"]) {
+	for (const name of ["log", "stopWhenFails", "autoConfig", "persistProbe"]) {
 		message[name] = form[name].checked;
 	}
 	for (const name of ["maxOutputPixels", "targetTileMs"]) {

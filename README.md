@@ -27,6 +27,7 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
     - [`operation` object](#operation-object)
     - [Render without setup](#render-without-setup)
   - [`probe` — parameters](#probe--parameters)
+    - [Report persistence](#report-persistence)
 - [Models](#models)
 - [Auto configuration and output limit](#auto-configuration-and-output-limit)
 - [Failure handling](#failure-handling)
@@ -89,7 +90,7 @@ Every message sent with `postMessage` is an object with an `action` property.
 
 | action   | Description |
 |----------|-------------|
-| `setup`  | Loads TensorFlow.js and UpscalerJS, applies the configuration (`log`, `stopWhenFails`, `autoConfig`, `maxOutputPixels`, `targetTileMs`) and preloads models (`preloadModels`). Can be sent more than once: the libraries are loaded only the first time (`alreadyLoaded: true` afterwards), while configuration and preloading are processed every time. Optional: useful to preload libraries and models (e.g. at page load) so the first render is faster. |
+| `setup`  | Loads TensorFlow.js and UpscalerJS, applies the configuration (`log`, `stopWhenFails`, `autoConfig`, `maxOutputPixels`, `targetTileMs`, `persistProbe`) and preloads models (`preloadModels`). Can be sent more than once: the libraries are loaded only the first time (`alreadyLoaded: true` afterwards), while configuration and preloading are processed every time. Optional: useful to preload libraries and models (e.g. at page load) so the first render is faster. |
 | `render` | Applies the `operations` to the image in order and returns the result. If the setup has not been done yet, it runs it first (see [Render without setup](#render-without-setup)). |
 | `probe`  | Inspects the device (capabilities, optional per-model benchmark) and returns a report with recommendations, kept in cache. Runs the setup first if needed. See [`probe` — parameters](#probe--parameters). |
 
@@ -111,6 +112,7 @@ All optional. They fall into three groups that behave differently when `setup` i
 | `autoConfig` | configuration | `boolean` | `false` | Renders fill the `patchSize`/`padding` they do not set from the probe benchmarks and apply the estimated output limit. Can be overridden per render. See [Auto configuration and output limit](#auto-configuration-and-output-limit). |
 | `maxOutputPixels` | configuration | `number \| null` | `null` | Explicit limit on the output size (width × height); always applied. `null` = no explicit limit. Can be overridden per render. |
 | `targetTileMs` | configuration | `number` | `100` | Target time per tile used to recommend `patchSize` (by `autoConfig` and by default in `probe`, which can override it per request). |
+| `persistProbe` | configuration | `boolean` | `true` | Keeps the probe report in IndexedDB across sessions (see [Report persistence](#report-persistence)). `false`: the saved report is neither used nor updated. |
 | `preloadModels` | preload | `(string \| object)[]` | — | Models to load and cache before answering: registered names, `{ model, modelVersion }` or custom `{ urls, global }`. Empty or `null`: models are loaded on demand by the renders that use them. |
 
 - **Loading** parameters are used only by the first successful setup and ignored afterwards.
@@ -230,9 +232,24 @@ The report is kept in the worker: later probes return it (`fromCache: true`) and
 | `recommendations` | `{ tier, maxOutputPixels, targetTileMs, models: { [model]: { patchSize, padding, estimatedTileMs } }, discouraged: [{ model, reason }] }` (see [Auto configuration and output limit](#auto-configuration-and-output-limit)) |
 | `probedAt` | ISO date of the capabilities collection |
 | `fromCache` | `true` when nothing was computed by this call |
+| `source` | `'computed'` (something was computed now), `'memory'` (cached report of this worker) or `'storage'` (report of a previous session, first use) |
+| `persisted` | `true` when the report is saved in IndexedDB |
+| `savedAt` | ISO date of the last save, when persisted |
+| `storedReportDiscarded` | only once, when a saved report could not be reused: the reason (e.g. `gpuRenderer changed (…)`, `older than 30 days`) |
+| `storageError` | only when saving failed (e.g. IndexedDB unavailable in private browsing): the error message; the worker keeps working in memory |
 | `setupMs` | duration of the implicit setup; `0` if the setup was already done |
 
-`gpuRenderer` identifies the graphics card and is commonly used for fingerprinting: avoid sending it to a server.
+`gpuRenderer` identifies the graphics card and is commonly used for fingerprinting: avoid sending it to a server. With persistence on, it is also stored in IndexedDB: it never leaves the device, but any script of the same site can read it.
+
+#### Report persistence
+
+Unless `persistProbe` is `false`, the report is kept in **IndexedDB** (database `upscalerOrchestrator`), so a new session (page reload, new worker) does not need to benchmark the models again:
+
+- **Load:** the saved report is read when the worker starts and validated on first use (first `probe`, or first render with `autoConfig`), when TensorFlow.js is loaded. It is discarded, and the reason reported once in `storedReportDiscarded`, if it is older than 30 days or if the TensorFlow.js backend, the TensorFlow.js version or the GPU renderer differ (e.g. another browser profile, an external monitor on a dual-GPU laptop, a different `tfjsVersion`). Model versions are already part of each benchmark key.
+- **Save:** whenever the report changes: first probe, `refresh: true`, new models benchmarked by `probe`, benchmarks measured by `autoConfig` during a render. Failed benchmarks are kept in memory but not saved, so they are measured again in the next session.
+- **Scope:** IndexedDB is shared by all pages of the same site: two open tabs may overwrite each other's report, the last save wins.
+- **Unavailable storage** (private browsing, strict privacy settings): no error, the report lives in memory only (`persisted: false`, `storageError`).
+- **Opt out:** `persistProbe: false` in `setup`; `refresh: true` overwrites the saved report.
 
 ## Models
 
