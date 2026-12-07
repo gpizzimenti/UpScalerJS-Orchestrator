@@ -48,6 +48,7 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
   - [Render with a progress bar](#render-with-a-progress-bar)
   - [Custom UMD model](#custom-umd-model)
   - [Probe the device](#probe-the-device)
+  - [Probe, then render with the recommended settings](#probe-then-render-with-the-recommended-settings)
   - [Render with automatic configuration](#render-with-automatic-configuration)
   - [Output size limit](#output-size-limit)
   - [Continue when an operation fails](#continue-when-an-operation-fails)
@@ -571,6 +572,72 @@ for (const { model, reason } of report.recommendations.discouraged) {
 // which models to offer); the worker itself does not read it back
 localStorage.setItem('upscalerProbe', JSON.stringify(report));
 ```
+
+### Probe, then render with the recommended settings
+
+Benchmark the candidate models first, then build the operations from the recommendations: deblurring, then the best usable ESRGAN model, each with the recommended `patchSize`/`padding`, skipping any model that is discouraged on this device or whose benchmark failed. ESRGAN candidates are ranked by quality first (thick, then medium, then slim) and, within the same quality, by scale factor (4× before 3×).
+
+```js
+const DEBLUR = 'MaximDeblurring';
+// quality first, then the higher scale factor
+const ESRGAN = [
+  'ESRGANThick4x', 'ESRGANThick3x',
+  'ESRGANMedium4x', 'ESRGANMedium3x',
+  'ESRGANSlim4x', 'ESRGANSlim3x'
+];
+
+const report = await send({
+  action: 'probe',
+  benchmark: true,
+  models: [DEBLUR, ...ESRGAN]
+});
+const { models: recommended, discouraged } = report.recommendations;
+
+// usable: benchmarked successfully (it has a recommendation) and not discouraged
+const usable = (model) =>
+  model in recommended && !discouraged.some((d) => d.model === model);
+
+const operation = (model) => ({
+  model,
+  patchSize: recommended[model].patchSize,
+  padding: recommended[model].padding
+});
+
+const operations = [];
+if (usable(DEBLUR)) operations.push(operation(DEBLUR));
+const esrgan = ESRGAN.find(usable); // first usable in priority order
+if (esrgan) operations.push(operation(esrgan));
+
+// a new ImageBitmap per attempt: a transferred bitmap cannot be sent again
+const render = async (ops) => {
+  const bitmap = await createImageBitmap(file);
+  return send({ action: 'render', image: bitmap, operations: ops }, [bitmap]);
+};
+
+if (operations.length === 0) {
+  console.warn('No suitable model on this device:', discouraged);
+} else {
+  let result;
+  try {
+    result = await render(operations);
+  } catch (err) {
+    // a 4× output over maxOutputPixels: retry with the 3× variant of the same quality
+    const fallback = esrgan?.replace(/4x$/, '3x');
+    if (err.code !== 'OUTPUT_TOO_LARGE' || !fallback || fallback === esrgan || !usable(fallback)) {
+      throw err;
+    }
+    console.warn(
+      `${esrgan} would produce ${err.details.width}×${err.details.height}: retrying with ${fallback}`
+    );
+    operations[operations.length - 1] = operation(fallback);
+    result = await render(operations); // may still fail with OUTPUT_TOO_LARGE: the image is too big
+  }
+  output.src = result.image;
+  console.table(result.steps); // patchSize / padding actually used per operation
+}
+```
+
+`OUTPUT_TOO_LARGE` is raised after loading the models and before any processing, so the retry costs only the check. The report is cached (and saved, see [Report persistence](#report-persistence)): running this again in a later session reuses the benchmarks without measuring the models again.
 
 ### Render with automatic configuration
 
