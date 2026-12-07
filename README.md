@@ -568,9 +568,9 @@ for (const { model, reason } of report.recommendations.discouraged) {
   console.warn(`${model}: ${reason}`);              // e.g. hide these options in the UI
 }
 
-// the worker keeps the report in memory only: store it to reuse it on the page (e.g. to decide
-// which models to offer); the worker itself does not read it back
-localStorage.setItem('upscalerProbe', JSON.stringify(report));
+// no need to store the report yourself: unless persistProbe is false, the worker saves it in
+// IndexedDB and reuses it in the next session (see Report persistence)
+console.log(report.source, report.persisted); // 'computed' | 'memory' | 'storage', true if saved
 ```
 
 ### Probe, then render with the recommended settings
