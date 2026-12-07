@@ -655,7 +655,7 @@ The [demo page](https://gpizzimenti.github.io/UpScalerJS-Orchestrator/demo/) (so
 - a toolbar selects the action and opens its panel, each with a preview of the exact message sent:
   - **`setup`**: versions, configuration, models to preload;
   - **`probe`**: `benchmark`, `refresh` and `targetTileMs`, models to benchmark, and optionally the options of the setup panel as `setup` for an implicit setup;
-  - `render` is coming;
+  - **`render`**: an *Original* area where an image is chosen by click or drag and drop, a *Rendered* area with the result (side by side on wide panels, stacked on narrow ones), an editor of the `operations` (model, `patchSize`, `padding`, `modelVersion`, reorder and remove), output parameters, per-render overrides of `stopWhenFails`, `autoConfig` and `maxOutputPixels`, and optionally the setup panel options as `setup`; while the render runs, a *Rendering…* overlay with a progress bar when `reportProgress` is on; the result shows its size, type, weight and time, with a download link; choosing a new image clears the previous result;
 - the *Messages* panel lists every message sent and received, with time, `requestId`, elapsed time and the JSON body (click a message to show or hide it), filters by kind, and new messages either at the bottom (*Auto-scroll*) or at the top (*Stack on top*);
 - *Recreate worker* starts a fresh worker, needed to test different loading parameters (they apply only to the first setup) or after `WORKER_UNUSABLE`.
 

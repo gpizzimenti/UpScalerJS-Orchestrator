@@ -63,6 +63,29 @@ const ui = {
 	probeForm: $("#panel-probe"),
 	probePreview: $("#probe-preview"),
 	runProbe: $("#run-probe"),
+	renderForm: $("#panel-render"),
+	renderPreview: $("#render-preview"),
+	runRender: $("#run-render"),
+	operationsList: $("#operations-list"),
+	addOperation: $("#add-operation"),
+	operationTemplate: $("#operation-template"),
+	dropZone: $("#drop-zone"),
+	fileInput: $("#render-file"),
+	dropHint: $("#drop-hint"),
+	originalImg: $("#original-img"),
+	originalCaption: $("#original-caption"),
+	renderedFrame: $("#rendered-frame"),
+	renderedImg: $("#rendered-img"),
+	renderedOpen: $("#rendered-open"),
+	imageDialog: $("#image-dialog"),
+	imageDialogImg: $("#image-dialog-img"),
+	imageDialogSize: $("#image-dialog-size"),
+	imageDialogHeader: $(".image-dialog-header"),
+	imageZoom: $("#image-zoom"),
+	renderedEmpty: $("#rendered-empty"),
+	renderedCaption: $("#rendered-caption"),
+	rendering: $("#rendering"),
+	renderProgress: $("#render-progress"),
 	probeModels: $("#probe-models"),
 	probeModelsGroups: $("#probe-models-groups"),
 	probeModelsCount: $("#probe-models-count"),
@@ -102,8 +125,15 @@ function updateWorkerState() {
 	}
 	ui.workerState.dataset.state = state;
 	ui.workerState.textContent = text;
-	ui.runSetup.disabled = app.pending.size > 0;
-	ui.runProbe.disabled = app.pending.size > 0;
+	updateRunButtons();
+}
+
+/** One request at a time from the page; render also needs an image. */
+function updateRunButtons() {
+	const busy = app.pending.size > 0;
+	ui.runSetup.disabled = busy;
+	ui.runProbe.disabled = busy;
+	ui.runRender.disabled = busy || !render.file;
 }
 
 function createWorker() {
@@ -131,6 +161,10 @@ function recreateWorker() {
 		});
 	}
 	app.pending.clear();
+	if (render.activeId !== null) {
+		resetRendered();
+		ui.renderedCaption.textContent = "Render aborted: worker recreated.";
+	}
 	createWorker();
 	addLocalEntry("sent", "Worker recreated", { url: WORKER_URL.href });
 	setStatus("Worker recreated: the next setup loads the libraries again.");
@@ -147,6 +181,7 @@ function send(message) {
 	addEntry("sent", full);
 	app.worker.postMessage(full);
 	updateWorkerState();
+	return requestId;
 }
 
 function onWorkerMessage(data) {
@@ -154,6 +189,7 @@ function onWorkerMessage(data) {
 	const elapsed = info ? Math.round(performance.now() - info.sentAt) : null;
 
 	addEntry(data?.status || "received", data, elapsed);
+	onRenderMessage(data);
 
 	// implicit setup of a render/probe: same check as an explicit setup
 	if (data?.phase === "setup") checkModelList(data.availableModels);
@@ -202,6 +238,9 @@ function toDisplayJson(value) {
 		(_key, v) => {
 			if (typeof v === "string" && v.startsWith("data:") && v.length > 200) {
 				return `${v.slice(0, 60)}… (${v.length} chars)`;
+			}
+			if (typeof File !== "undefined" && v instanceof File) {
+				return `[File "${v.name}" ${v.type || "unknown type"}, ${v.size} bytes]`;
 			}
 			if (typeof Blob !== "undefined" && v instanceof Blob) {
 				return `[Blob ${v.type || "unknown type"}, ${v.size} bytes]`;
@@ -389,7 +428,8 @@ function buildSetupMessage() {
 function onSetupChange() {
 	ui.setupPreview.textContent = toDisplayJson(buildSetupMessage());
 	updateModelPicker(ui.modelsGroups, ui.modelsCount);
-	onProbeChange(); // the probe message may embed the setup options
+	onProbeChange(); // the probe and render messages may embed the setup options
+	onRenderChange();
 }
 
 function onSetupSubmit(event) {
@@ -452,6 +492,388 @@ function onProbeSubmit(event) {
 	send(buildProbeMessage());
 }
 
+// ─── Render panel ────────────────────────────────────────────────────────────
+
+const render = {
+	/** Image chosen in "Original" (sent as is: copying a File to the worker is cheap) */
+	file: null,
+	/** Object URLs to release when replaced */
+	originalUrl: null,
+	renderedUrl: null,
+	/** requestId whose result goes to "Rendered"; results of other requests are ignored */
+	activeId: null,
+	/** Unique ids for the operation rows */
+	nextOperation: 0,
+};
+
+function formatBytes(n) {
+	if (n < 1024) return `${n} B`;
+	if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+	return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fillModelSelect(select, selected) {
+	for (const [title, names] of MODEL_GROUPS) {
+		const group = document.createElement("optgroup");
+		group.label = title;
+		for (const name of names) {
+			const option = new Option(name, name, false, name === selected);
+			group.append(option);
+		}
+		select.append(group);
+	}
+}
+
+/** Adds an operation row; labels get unique ids, buttons a positional name. */
+function addOperation(model = "ESRGANSlim2x") {
+	const row = ui.operationTemplate.content.firstElementChild.cloneNode(true);
+	const n = render.nextOperation++;
+	for (const control of row.querySelectorAll("[data-name]")) {
+		control.id = `op-${n}-${control.dataset.name}`;
+		control.name = `op-${n}-${control.dataset.name}`;
+		row.querySelector(`label[data-for="${control.dataset.name}"]`).htmlFor =
+			control.id;
+	}
+	fillModelSelect(row.querySelector('[data-name="model"]'), model);
+	ui.operationsList.append(row);
+	refreshOperations();
+}
+
+/** Renumbers the rows and updates the move/remove buttons. */
+function refreshOperations() {
+	const rows = [...ui.operationsList.children];
+	rows.forEach((row, i) => {
+		row.querySelector(".op-index").textContent = `${i + 1}.`;
+		const up = row.querySelector('[data-op="up"]');
+		const down = row.querySelector('[data-op="down"]');
+		const remove = row.querySelector('[data-op="remove"]');
+		up.disabled = i === 0;
+		down.disabled = i === rows.length - 1;
+		remove.disabled = rows.length === 1; // a render needs at least one operation
+		up.ariaLabel = `Move operation ${i + 1} up`;
+		down.ariaLabel = `Move operation ${i + 1} down`;
+		remove.ariaLabel = `Remove operation ${i + 1}`;
+	});
+	onRenderChange();
+}
+
+function onOperationClick(event) {
+	const button = event.target.closest("button[data-op]");
+	if (!button) return;
+	const row = button.closest(".operation");
+	const op = button.dataset.op;
+	if (op === "up" && row.previousElementSibling) {
+		row.previousElementSibling.before(row);
+	} else if (op === "down" && row.nextElementSibling) {
+		row.nextElementSibling.after(row);
+	} else if (op === "remove") {
+		const next = row.nextElementSibling || row.previousElementSibling;
+		row.remove();
+		// keep the focus in the list instead of losing it with the removed button
+		next?.querySelector('[data-op="remove"]')?.focus();
+	}
+	refreshOperations();
+	if (op !== "remove") button.focus();
+}
+
+function readOperations() {
+	return [...ui.operationsList.children].map((row) => {
+		const value = (name) => row.querySelector(`[data-name="${name}"]`);
+		const operation = { model: value("model").value };
+		for (const name of ["patchSize", "padding"]) {
+			const input = value(name);
+			if (input.value !== "" && !Number.isNaN(input.valueAsNumber)) {
+				operation[name] = input.valueAsNumber;
+			}
+		}
+		const version = value("modelVersion").value.trim();
+		if (version) operation.modelVersion = version;
+		return operation;
+	});
+}
+
+/** Builds the render message: empty fields and "setup value" overrides are not sent. */
+function buildRenderMessage() {
+	const form = ui.renderForm.elements;
+	const message = {
+		action: "render",
+		image: render.file,
+		operations: readOperations(),
+		outputFormat: form.outputFormat.value,
+		outputType: form.outputType.value,
+		reportProgress: form.reportProgress.checked,
+	};
+	const quality = form.outputQuality;
+	if (
+		!quality.disabled &&
+		quality.value !== "" &&
+		!Number.isNaN(quality.valueAsNumber)
+	) {
+		message.outputQuality = quality.valueAsNumber;
+	}
+	for (const name of ["stopWhenFails", "autoConfig"]) {
+		if (form[name].value !== "") message[name] = form[name].value === "true";
+	}
+	if (form.limitMode.value === "none") message.maxOutputPixels = null;
+	if (form.limitMode.value === "limit") {
+		const limit = form.maxOutputPixels;
+		if (limit.value !== "" && !Number.isNaN(limit.valueAsNumber)) {
+			message.maxOutputPixels = limit.valueAsNumber;
+		}
+	}
+	if (form.includeSetup.checked) {
+		const { action: _action, ...setup } = buildSetupMessage();
+		message.setup = setup;
+	}
+	return message;
+}
+
+function onRenderChange() {
+	const form = ui.renderForm.elements;
+	form.outputQuality.disabled = form.outputType.value === "image/png";
+	const limited = form.limitMode.value === "limit";
+	form.maxOutputPixels.disabled = !limited;
+	form.maxOutputPixels.required = limited;
+	ui.renderPreview.textContent = toDisplayJson(buildRenderMessage());
+	updateRunButtons();
+}
+
+// ── Original ──
+
+function chooseFile(file) {
+	if (!file) return;
+	if (!file.type.startsWith("image/")) {
+		setStatus(`"${file.name}" is not an image.`);
+		return;
+	}
+	render.file = file;
+	if (render.originalUrl) URL.revokeObjectURL(render.originalUrl);
+	render.originalUrl = URL.createObjectURL(file);
+	ui.originalImg.alt = `Original: ${file.name}`;
+	ui.originalImg.src = render.originalUrl;
+	ui.originalImg.hidden = false;
+	ui.dropHint.hidden = true;
+	ui.originalCaption.textContent = `${file.name} · ${file.type} · ${formatBytes(file.size)}`;
+	ui.originalImg.decode().then(
+		() => {
+			ui.originalCaption.textContent = `${file.name} · ${ui.originalImg.naturalWidth}×${ui.originalImg.naturalHeight} · ${file.type} · ${formatBytes(file.size)}`;
+		},
+		() => setStatus(`"${file.name}" cannot be decoded by the browser.`),
+	);
+	resetRendered();
+	onRenderChange();
+}
+
+// ── Rendered ──
+
+/** Space the dialog can give to the image: the page minus margins, borders and header. */
+function imageDialogRoom() {
+	const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+	return {
+		width: innerWidth - 2 * rem - 2,
+		height: innerHeight - 2 * rem - 2 - ui.imageDialogHeader.offsetHeight,
+	};
+}
+
+/**
+ * Shows the dialog image at actual size or fitted (contain) in the dialog.
+ * The toggle is offered only when the actual size does not fit.
+ */
+function setImageZoom(fit) {
+	const img = ui.imageDialogImg;
+	// sizes of the already decoded Rendered image: the dialog copy may still be decoding
+	const { naturalWidth: width, naturalHeight: height } = ui.renderedImg;
+	const room = imageDialogRoom();
+	const larger = width > room.width || height > room.height;
+	const fitted = fit && larger;
+	const scale = fitted ? Math.min(room.width / width, room.height / height) : 1;
+	img.width = Math.max(1, Math.floor(width * scale));
+	img.height = Math.max(1, Math.floor(height * scale));
+	ui.imageZoom.disabled = !larger;
+	ui.imageZoom.dataset.zoom = fitted ? "fit" : "actual";
+	const hint = fitted
+		? "Click to show the image at actual size"
+		: "Click to fit the image in the window";
+	if (larger) {
+		ui.imageZoom.title = hint;
+		ui.imageZoom.ariaLabel = hint;
+	} else {
+		ui.imageZoom.removeAttribute("title");
+		ui.imageZoom.removeAttribute("aria-label");
+	}
+	ui.imageDialogSize.textContent = fitted
+		? `${width}×${height} · fitted ${Math.round(scale * 100)}%`
+		: `${width}×${height}`;
+}
+
+/** Modal with the rendered image at its actual size (scrollable when larger than the page). */
+function openImageDialog() {
+	if (ui.renderedOpen.hidden || !ui.renderedImg.src) return;
+	ui.imageDialogImg.src = ui.renderedImg.src;
+	ui.imageDialogImg.alt = ui.renderedImg.alt;
+	ui.imageDialog.showModal(); // first, so the header height is measurable
+	setImageZoom(false);
+}
+
+function initImageDialog() {
+	ui.renderedOpen.addEventListener("click", openImageDialog);
+	ui.imageZoom.addEventListener("click", () =>
+		setImageZoom(ui.imageZoom.dataset.zoom !== "fit"),
+	);
+	// keep the fitted size right when the window changes
+	addEventListener("resize", () => {
+		if (ui.imageDialog.open) setImageZoom(ui.imageZoom.dataset.zoom === "fit");
+	});
+	// Light dismiss for browsers without <dialog closedby>
+	if (!("closedBy" in HTMLDialogElement.prototype)) {
+		ui.imageDialog.addEventListener("click", (event) => {
+			if (event.target !== ui.imageDialog) return;
+			const rect = ui.imageDialog.getBoundingClientRect();
+			const inside =
+				rect.top <= event.clientY &&
+				event.clientY <= rect.bottom &&
+				rect.left <= event.clientX &&
+				event.clientX <= rect.right;
+			if (!inside) ui.imageDialog.close();
+		});
+	}
+}
+
+function setRendering(active, withProgress = false) {
+	ui.rendering.hidden = !active;
+	ui.renderedFrame.ariaBusy = String(active);
+	ui.renderProgress.hidden = !withProgress;
+	ui.renderProgress.removeAttribute("value"); // indeterminate until the first progress
+	// the placeholder text would show through the overlay
+	ui.renderedEmpty.hidden = active || !ui.renderedOpen.hidden;
+}
+
+/** Clears "Rendered"; a render still running is no longer shown when it ends. */
+function resetRendered() {
+	render.activeId = null;
+	setRendering(false);
+	if (render.renderedUrl) URL.revokeObjectURL(render.renderedUrl);
+	render.renderedUrl = null;
+	ui.renderedOpen.hidden = true;
+	ui.renderedImg.removeAttribute("src");
+	ui.imageDialogImg.removeAttribute("src");
+	ui.renderedEmpty.hidden = false;
+	ui.renderedCaption.replaceChildren();
+}
+
+function showRenderResult(data) {
+	setRendering(false);
+	if (render.renderedUrl) URL.revokeObjectURL(render.renderedUrl);
+	render.renderedUrl = null;
+	let src = data.image;
+	if (typeof Blob !== "undefined" && data.image instanceof Blob) {
+		render.renderedUrl = URL.createObjectURL(data.image);
+		src = render.renderedUrl;
+	}
+	ui.renderedImg.src = src;
+	ui.renderedImg.alt = `Rendered image, ${data.width}×${data.height}`;
+	ui.renderedOpen.hidden = false;
+	ui.renderedEmpty.hidden = true;
+
+	const parts = [
+		`${data.width}×${data.height}`,
+		data.mimeType,
+		formatBytes(data.bytes),
+		`${data.totalMs} ms`,
+	];
+	if (data.partial) parts.push(`partial: ${data.failedSteps} failed`);
+	const download = document.createElement("a");
+	const extension = (data.mimeType || "image/png").split("/")[1];
+	download.href = src;
+	download.download = `rendered.${extension}`;
+	download.textContent = "Download";
+	ui.renderedCaption.replaceChildren(`${parts.join(" · ")} · `, download);
+}
+
+function showRenderError(data) {
+	setRendering(false);
+	ui.renderedCaption.textContent = `Error ${data.error?.code}: ${data.error?.message}`;
+}
+
+/** Messages of the active render update "Rendered". */
+function onRenderMessage(data) {
+	if (data?.action !== "render" || data.requestId !== render.activeId) return;
+	if (data.status === "progress") {
+		if (data.phase === "render" && data.totalSteps > 0) {
+			ui.renderProgress.value = Math.min(
+				1,
+				(data.step + data.progress) / data.totalSteps,
+			);
+		}
+		return;
+	}
+	if (data.status === "success") showRenderResult(data);
+	else if (data.status === "error") showRenderError(data);
+	render.activeId = null;
+}
+
+function onRenderSubmit(event) {
+	event.preventDefault();
+	if (!render.file) {
+		setStatus("Choose an image in Original first.");
+		ui.fileInput.focus();
+		return;
+	}
+	if (!ui.renderForm.checkValidity()) {
+		ui.renderForm.reportValidity();
+		return;
+	}
+	if (
+		ui.renderForm.elements.includeSetup.checked &&
+		!ui.setupForm.checkValidity()
+	) {
+		document.querySelector("#action-setup").checked = true;
+		showPanel("setup");
+		ui.setupForm.reportValidity();
+		setStatus("Fix the setup options before sending them with the render.");
+		return;
+	}
+	const message = buildRenderMessage();
+	resetRendered();
+	render.activeId = send(message);
+	setRendering(true, message.reportProgress);
+}
+
+function initRenderPanel() {
+	addOperation();
+	initImageDialog();
+	ui.operationsList.addEventListener("click", onOperationClick);
+	ui.addOperation.addEventListener("click", () => {
+		addOperation();
+		ui.operationsList.lastElementChild
+			.querySelector('[data-name="model"]')
+			.focus();
+	});
+	ui.renderForm.addEventListener("input", onRenderChange);
+	ui.renderForm.addEventListener("change", onRenderChange);
+	ui.renderForm.addEventListener("submit", onRenderSubmit);
+
+	ui.fileInput.addEventListener("change", () => {
+		chooseFile(ui.fileInput.files[0]);
+		ui.fileInput.value = ""; // choosing the same file again still triggers change
+	});
+	ui.dropZone.addEventListener("dragover", (event) => {
+		event.preventDefault(); // allows dropping
+		event.dataTransfer.dropEffect = "copy";
+		ui.dropZone.classList.add("dragging");
+	});
+	ui.dropZone.addEventListener("dragleave", (event) => {
+		if (!ui.dropZone.contains(event.relatedTarget)) {
+			ui.dropZone.classList.remove("dragging");
+		}
+	});
+	ui.dropZone.addEventListener("drop", (event) => {
+		event.preventDefault();
+		ui.dropZone.classList.remove("dragging");
+		chooseFile(event.dataTransfer.files[0]);
+	});
+}
+
 // ─── Toolbar ─────────────────────────────────────────────────────────────────
 
 function showPanel(action) {
@@ -468,6 +890,7 @@ function init() {
 		"probe-model",
 		onProbeChange,
 	);
+	initRenderPanel();
 	onSetupChange();
 
 	ui.setupForm.addEventListener("input", onSetupChange);

@@ -47,8 +47,8 @@
 							<input type="radio" id="action-setup" name="action" value="setup" checked />
 							setup</label>
 						<label for="action-render">
-							<input type="radio" id="action-render" name="action" value="render" disabled />
-							render <small>(coming soon)</small>
+							<input type="radio" id="action-render" name="action" value="render" />
+							render
 						</label>
 						<label for="action-probe">
 						<input type="radio" id="action-probe" name="action" value="probe" />	
@@ -152,10 +152,128 @@
 					</div>
 				</form>
 
-				<section id="panel-render" class="panel" data-action="render" aria-labelledby="panel-render-title" hidden>
+				<form id="panel-render" class="panel" data-action="render" aria-labelledby="panel-render-title" novalidate hidden>
 					<h2 id="panel-render-title">render</h2>
-					<p>Coming soon.</p>
-				</section>
+
+					<div class="views">
+						<div class="views-grid">
+							<section class="view" aria-labelledby="view-original-title">
+								<h3 id="view-original-title">Original</h3>
+								<div class="view-frame drop-zone" id="drop-zone">
+									<input type="file" id="render-file" accept="image/*" class="visually-hidden" aria-describedby="drop-hint" />
+									<label for="render-file" class="drop-label">
+										<img id="original-img" alt="" hidden />
+										<span class="view-empty" id="drop-hint">Drop an image here, or click to choose a file</span>
+									</label>
+								</div>
+								<p class="view-caption" id="original-caption"></p>
+							</section>
+
+							<section class="view" aria-labelledby="view-rendered-title">
+								<h3 id="view-rendered-title">Rendered</h3>
+								<div class="view-frame" id="rendered-frame" aria-busy="false">
+									<button type="button" class="view-open" id="rendered-open" aria-haspopup="dialog" title="Show at actual size" hidden>
+										<img id="rendered-img" alt="" />
+									</button>
+									<span class="view-empty" id="rendered-empty">Run a render to see the result</span>
+									<div class="rendering" id="rendering" hidden>
+										<p class="rendering-text">Rendering<span class="dots" aria-hidden="true"></span></p>
+										<progress id="render-progress" max="1" aria-label="Render progress" hidden></progress>
+									</div>
+								</div>
+								<p class="view-caption" id="rendered-caption"></p>
+							</section>
+						</div>
+					</div>
+
+					<fieldset class="operations">
+						<legend><code>operations</code></legend>
+						<p class="hint">Applied in order. Empty fields are not sent: the worker uses its defaults (<code>patchSize</code> 64, <code>padding</code> 4, registry version) or <code>autoConfig</code>.</p>
+						<ol id="operations-list" class="operations-list"></ol>
+						<button type="button" id="add-operation">Add operation</button>
+					</fieldset>
+
+					<fieldset>
+						<legend>Output</legend>
+						<div class="field">
+							<label for="render-outputFormat"><code>outputFormat</code></label>
+							<select id="render-outputFormat" name="outputFormat">
+								<option value="dataURL" selected>dataURL</option>
+								<option value="blob">blob</option>
+							</select>
+						</div>
+						<div class="field">
+							<label for="render-outputType"><code>outputType</code></label>
+							<select id="render-outputType" name="outputType">
+								<option value="image/png" selected>image/png</option>
+								<option value="image/jpeg">image/jpeg</option>
+								<option value="image/webp">image/webp</option>
+							</select>
+						</div>
+						<div class="field">
+							<label for="render-outputQuality"><code>outputQuality</code></label>
+							<input type="number" id="render-outputQuality" name="outputQuality" min="0" max="1" step="0.01" placeholder="browser default" disabled aria-describedby="quality-hint" />
+						</div>
+						<p id="quality-hint" class="hint">0–1, only for <code>image/jpeg</code> and <code>image/webp</code>. Empty: not sent.</p>
+						<div class="check">
+							<label for="render-reportProgress">
+								<input type="checkbox" id="render-reportProgress" name="reportProgress" />
+								<code>reportProgress</code> — progress messages and progress bar
+							</label>
+						</div>
+					</fieldset>
+
+					<fieldset>
+						<legend>Overrides <small>(this render only)</small></legend>
+						<div class="field">
+							<label for="render-stopWhenFails"><code>stopWhenFails</code></label>
+							<select id="render-stopWhenFails" name="stopWhenFails">
+								<option value="" selected>setup value (not sent)</option>
+								<option value="true">true</option>
+								<option value="false">false</option>
+							</select>
+						</div>
+						<div class="field">
+							<label for="render-autoConfig"><code>autoConfig</code></label>
+							<select id="render-autoConfig" name="autoConfig">
+								<option value="" selected>setup value (not sent)</option>
+								<option value="true">true</option>
+								<option value="false">false</option>
+							</select>
+						</div>
+						<div class="field">
+							<label for="render-limitMode"><code>maxOutputPixels</code></label>
+							<select id="render-limitMode" name="limitMode">
+								<option value="" selected>setup value (not sent)</option>
+								<option value="limit">limit</option>
+								<option value="none">no limit (null)</option>
+							</select>
+							<input type="number" id="render-maxOutputPixels" name="maxOutputPixels" min="1" step="1" placeholder="pixels, e.g. 16000000" aria-label="maxOutputPixels limit" disabled />
+						</div>
+					</fieldset>
+
+					<fieldset>
+						<legend>Implicit setup</legend>
+						<div class="check">
+							<label for="render-include-setup">
+								<input type="checkbox" id="render-include-setup" name="includeSetup" aria-describedby="render-setup-hint" />
+								Send the options of the <em>setup</em> panel as <code>setup</code>
+							</label>
+						</div>
+						<p id="render-setup-hint" class="hint">Used by the worker only if it has not been set up yet (e.g. right after <em>Recreate worker</em>); ignored otherwise.</p>
+					</fieldset>
+
+					<details class="preview" open>
+						<summary>Message preview</summary>
+						<p class="hint">Exactly what will be sent (a <code>requestId</code> is added on send; the image is sent as the chosen file).</p>
+						<pre><code id="render-preview"></code></pre>
+						<button type="button" class="copy" data-copy="render-preview">Copy</button>
+					</details>
+
+					<div class="submit-row">
+						<button type="submit" class="primary" id="run-render" disabled>Run render</button>
+					</div>
+				</form>
 
 				<form id="panel-probe" class="panel" data-action="probe" aria-labelledby="panel-probe-title" novalidate hidden>
 					<h2 id="panel-probe-title">probe</h2>
@@ -259,6 +377,20 @@
 			</section>
 		</main>
 
+		<dialog id="image-dialog" class="image-dialog" closedby="any" aria-labelledby="image-dialog-title">
+			<header class="image-dialog-header">
+				<h2 id="image-dialog-title">Rendered image <small id="image-dialog-size"></small></h2>
+				<form method="dialog">
+					<button type="submit" autofocus>Close</button>
+				</form>
+			</header>
+			<div class="image-dialog-body">
+				<button type="button" class="image-zoom" id="image-zoom">
+					<img id="image-dialog-img" alt="" />
+				</button>
+			</div>
+		</dialog>
+
 		<template id="log-entry-template">
 			<li class="entry">
 				<details>
@@ -269,6 +401,33 @@
 					<pre><code></code></pre>
 					<button type="button" class="copy">Copy JSON</button>
 				</details>
+			</li>
+		</template>
+
+		<template id="operation-template">
+			<li class="operation">
+				<span class="op-index" aria-hidden="true"></span>
+				<div class="field op-model-field">
+					<label data-for="model">model</label>
+					<select data-name="model" required></select>
+				</div>
+				<div class="field">
+					<label data-for="patchSize"><code>patchSize</code></label>
+					<input type="number" data-name="patchSize" min="1" step="1" placeholder="64" />
+				</div>
+				<div class="field">
+					<label data-for="padding"><code>padding</code></label>
+					<input type="number" data-name="padding" min="0" step="1" placeholder="4" />
+				</div>
+				<div class="field">
+					<label data-for="modelVersion"><code>modelVersion</code></label>
+					<input type="text" data-name="modelVersion" placeholder="registry" pattern="[0-9A-Za-z.\-+~^]{1,64}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" />
+				</div>
+				<div class="op-tools">
+					<button type="button" data-op="up">↑</button>
+					<button type="button" data-op="down">↓</button>
+					<button type="button" data-op="remove">✕</button>
+				</div>
 			</li>
 		</template>
 	</body>
