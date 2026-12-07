@@ -9,7 +9,7 @@
  *   const worker = new Worker('upscalerOrchestrator.ww.js'); // NOT { type: 'module' }
  *
  * ── Protocol ────────────────────────────────────────────────────────────────
- * Request:   { action: 'setup' | 'render' | 'probe', requestId?: any, ...params }
+ * Request:   { action: 'setup' | 'render' | 'probe' | 'cancel', requestId?: any, ...params }
  * Response:  { action, requestId, status: 'success' | 'error', ...payload }
  *            on error: { ..., status: 'error', error: { code, message, details? } }
  *
@@ -46,7 +46,9 @@
  * Success response:
  *   { status: 'success', alreadyLoaded, sources, availableModels, config, loadedModels,
  *     preload?: { loaded: [names], failed: [{ model, error }] },
- *     requestedVersions, tfVersion, failedAttempts }  (last three only when loading now)
+ *     cancelGranularity, requestedVersions, tfVersion, failedAttempts }
+ *     (last three only when loading now)
+ *   cancelGranularity: 'tile' | 'operation', how soon a running render stops on 'cancel'
  *   A partially failed preload does not fail the setup.
  *
  * ── action = 'render' ───────────────────────────────────────────────────────
@@ -108,6 +110,7 @@
  *     Detection is heuristic; a browser/GPU crash that kills the tab cannot be caught.
  *
  * Render requests run one at a time (queue), so GPU memory usage does not overlap.
+ * A render (or probe) can be stopped with action 'cancel': it then ends with CANCELLED.
  *
  * Output limit: checked after loading the models and before any processing, from the
  * scale factors (registry, else model definition; skipped if unknown). Precedence:
@@ -139,6 +142,27 @@
  * Recommendations are heuristics (thresholds to be calibrated on real devices); autoConfig
  * never changes the model of an operation, only patchSize/padding and the output limit.
  *
+ * ── action = 'cancel' ───────────────────────────────────────────────────────
+ * Stops render and probe requests; processed at once, also while a render is running.
+ * Params (exactly one):
+ *   target  requestId of the request to cancel (requests sent without requestId can
+ *           only be cancelled with all)
+ *   all     true: cancel every pending render and probe
+ * Success response (always, also when nothing matched):
+ *   { status: 'success', cancelled: [{ requestId, action, stage }] }
+ * The cancelled request ends with error CANCELLED, details: { stage, ... }:
+ *   - stage 'setup' | 'queued' | 'loading': answered at once. A shared setup or a model
+ *     download goes on in the background and stays cached for the next requests.
+ *   - stage 'running': stops at the next check, between tiles (cancelGranularity 'tile')
+ *     or between operations ('operation'); a single untiled operation (patchSize null)
+ *     cannot be interrupted. Render details: { step, model, completedSteps, steps }.
+ *   - stage 'encoding': the encoded image is discarded.
+ *   A cancelled probe keeps the benchmarks measured so far (details.benchmarked).
+ * A setup cannot be cancelled. To stop everything at once, terminate the worker.
+ * 'tile' granularity replaces tf.nextFrame, which UpscalerJS awaits between tiles, with a
+ * yield to the event loop at most every 20 ms; if tf.nextFrame is read-only the
+ * granularity is 'operation'.
+ *
  * Error codes:
  *   INVALID_MESSAGE        message is not an object
  *   MISSING_ACTION         action property missing/empty
@@ -155,6 +179,7 @@
  *   OUTPUT_ENCODE_FAILED   error while encoding the final image
  *   OUTPUT_TOO_LARGE       the output would exceed maxOutputPixels (nothing executed)
  *   WORKER_UNUSABLE        the GPU context was lost: terminate and recreate the worker
+ *   CANCELLED              the request was stopped by action 'cancel' (details.stage)
  *   UNEXPECTED_ERROR       unclassified error
  *
  * Per-attempt diagnosis (attempts[].reason):
@@ -168,7 +193,7 @@
 // biome-ignore lint/suspicious/noRedundantUseStrict: no explanation
 "use strict";
 
-const ALLOWED_ACTIONS = Object.freeze(["setup", "render", "probe"]);
+const ALLOWED_ACTIONS = Object.freeze(["setup", "render", "probe", "cancel"]);
 
 // Aligned default versions: upscaler 1.0.0-beta.19 declares peerDependency @tensorflow/tfjs ~4.11.0
 const DEFAULT_VERSIONS = Object.freeze({
@@ -337,6 +362,8 @@ const state = {
 	loadedModels: new Set(), // model keys whose weights are loaded
 	broken: null, // { reason } once the GPU context is lost: the worker is unusable
 	renderQueue: Promise.resolve(), // serializes renders
+	active: new Set(), // contexts of the cancellable requests not answered yet
+	cancelGranularity: null, // 'tile' | 'operation', set by the setup
 };
 
 const LOG_PREFIX = "[UpscalerOrchestrator]";
@@ -691,10 +718,12 @@ async function doSetup(params) {
 
 	state.UpscalerCtor = up.value;
 	state.sources = { tfjs: tfSource, upscaler: up.url };
+	state.cancelGranularity = installYieldHook();
 	state.ready = true;
 
 	return {
 		sources: state.sources,
+		cancelGranularity: state.cancelGranularity,
 		requestedVersions: useCdnFallback ? versions : null,
 		availableModels: Object.keys(MODEL_REGISTRY),
 		tfVersion: self.tf?.version ? self.tf.version.tfjs || null : null,
@@ -760,6 +789,7 @@ async function runSetup(params) {
 		? {
 				alreadyLoaded: true,
 				sources: state.sources,
+				cancelGranularity: state.cancelGranularity,
 				availableModels: Object.keys(MODEL_REGISTRY),
 			}
 		: { alreadyLoaded: false, ...(await ensureSetup(params)) };
@@ -1256,19 +1286,31 @@ function stopError(
 	);
 }
 
-async function doRender(opts, requestId, setupMs) {
+async function doRender(opts, requestId, setupMs, ctx) {
 	const tf = self.tf;
 	const stopWhenFails = opts.stopWhenFails ?? state.config.stopWhenFails;
 	const total = opts.operations.length;
 
+	throwIfCancelled(ctx); // cancelled while queued
+	ctx.stage = "loading";
 	const t0 = performance.now();
-	const imageData = await toImageData(opts.image);
+	// decoding and downloads stop waiting at once on cancel (not GPU work: the queue can move on)
+	const imageData = await guard(ctx, toImageData(opts.image));
 
 	// Models of all operations, loaded in parallel (shared with pending preloads)
-	const loads = await Promise.allSettled(
-		opts.operations.map((op) => getUpscaler(op.model)),
+	const loads = await guard(
+		ctx,
+		Promise.allSettled(opts.operations.map((op) => getUpscaler(op.model))),
 	);
 	const steps = [];
+	const cancelDetails = (index) => ({
+		step: index,
+		model: index === null ? null : opts.operations[index].model.label,
+		completedSteps: steps
+			.filter((step) => step.status === "done")
+			.map((step) => step.index),
+		steps,
+	});
 
 	// With stopWhenFails, a model that cannot be loaded ends the render before any work
 	if (stopWhenFails) {
@@ -1296,6 +1338,8 @@ async function doRender(opts, requestId, setupMs) {
 	const outputLimit = limit
 		? checkOutputSize(imageData, opts.operations, loads, limit)
 		: undefined;
+	throwIfCancelled(ctx);
+	ctx.stage = "running";
 
 	let current;
 	try {
@@ -1311,6 +1355,9 @@ async function doRender(opts, requestId, setupMs) {
 
 	try {
 		for (let i = 0; i < total; i++) {
+			// lets a 'cancel' message in, also when the yield hook is not installed
+			await yieldToEventLoop();
+			throwIfCancelled(ctx, cancelDetails(i));
 			const op = opts.operations[i];
 			const label = op.model.label;
 			const inputSize = { width: current.shape[1], height: current.shape[0] };
@@ -1342,7 +1389,9 @@ async function doRender(opts, requestId, setupMs) {
 			}
 			const upscaler = loads[i].value;
 
-			const execOptions = { output: "tensor" };
+			const execOptions = { output: "tensor", signal: ctx.signal };
+			// UpscalerJS awaits tf.nextFrame between tiles: replaced by the yield hook
+			if (state.cancelGranularity === "tile") execOptions.awaitNextFrame = true;
 			if (op.patchSize !== null) {
 				execOptions.patchSize = op.patchSize;
 				execOptions.padding = op.padding;
@@ -1371,6 +1420,8 @@ async function doRender(opts, requestId, setupMs) {
 					throw new Error("the model did not return a tensor");
 				}
 			} catch (err) {
+				// UpscalerJS throws its AbortError and disposes its tensors
+				if (ctx.signal.aborted) throw cancelledError(ctx, cancelDetails(i));
 				fail(analyzeError(err, "RENDER_FAILED"), "execution");
 				continue;
 			}
@@ -1400,6 +1451,9 @@ async function doRender(opts, requestId, setupMs) {
 			);
 		}
 
+		await yieldToEventLoop();
+		throwIfCancelled(ctx, cancelDetails(null));
+		ctx.stage = "encoding";
 		let encoded;
 		try {
 			encoded = await tensorToBlob(
@@ -1419,6 +1473,7 @@ async function doRender(opts, requestId, setupMs) {
 			opts.outputFormat === "blob"
 				? encoded.blob
 				: await blobToDataURL(encoded.blob);
+		throwIfCancelled(ctx, cancelDetails(null)); // cancelled while encoding
 		reply("render", requestId, {
 			status: "success",
 			image,
@@ -1445,7 +1500,7 @@ async function doRender(opts, requestId, setupMs) {
  * reports it as a 'setup' phase progress message and tags failures with phase 'setup'.
  * @returns {Promise<number>} setup duration in ms
  */
-async function setupForRequest(action, setupParams, requestId) {
+async function setupForRequest(action, setupParams, requestId, ctx) {
 	const ts = performance.now();
 	let result;
 	try {
@@ -1459,6 +1514,8 @@ async function setupForRequest(action, setupParams, requestId) {
 		);
 	}
 	const setupMs = Math.round(performance.now() - ts);
+	// a request cancelled during the setup has already received its final message
+	if (ctx.signal.aborted) return setupMs;
 	reply(action, requestId, {
 		status: "progress",
 		phase: "setup",
@@ -1472,14 +1529,26 @@ async function handleRender(params, requestId) {
 	// Validate immediately, before any download and before entering the queue
 	const opts = normalizeRenderParams(params);
 	assertImageEnv();
-	// Setup on demand: done once, shared by concurrent renders
-	const setupMs = state.ready
-		? 0
-		: await setupForRequest("render", opts.setup, requestId);
-	// Queue: one render at a time; a failed render does not block the next ones
-	const job = state.renderQueue.then(() => doRender(opts, requestId, setupMs));
-	state.renderQueue = job.catch(() => {});
-	await job;
+	const ctx = trackRequest(
+		"render",
+		requestId,
+		state.ready ? "queued" : "setup",
+	);
+	try {
+		// Setup on demand: done once, shared by concurrent renders
+		const setupMs = state.ready
+			? 0
+			: await guard(ctx, setupForRequest("render", opts.setup, requestId, ctx));
+		ctx.stage = "queued";
+		// Queue: one render at a time; a failed render does not block the next ones
+		const job = state.renderQueue.then(() =>
+			doRender(opts, requestId, setupMs, ctx),
+		);
+		state.renderQueue = job.catch(() => {});
+		await guard(ctx, job);
+	} finally {
+		untrackRequest(ctx);
+	}
 }
 
 // ─── Probe: device capabilities, benchmarks, recommendations ────────────────
@@ -1954,17 +2023,36 @@ function normalizeProbeParams(params) {
 	return { benchmark, refresh, models: specs, targetTileMs, setup };
 }
 
-async function runProbe(opts) {
+async function runProbe(opts, ctx) {
+	throwIfCancelled(ctx); // cancelled while queued
+	ctx.stage = "running";
+	const benchmarked = [];
+	ctx.progress = { benchmarked };
 	let computed = await ensureProbe(opts.refresh);
-	if (opts.benchmark) {
-		for (const spec of opts.models ?? defaultBenchmarkSpecs()) {
-			if (opts.refresh || !state.probe.benchmarks.has(spec.key)) {
+	try {
+		if (opts.benchmark) {
+			for (const spec of opts.models ?? defaultBenchmarkSpecs()) {
+				if (!opts.refresh && state.probe.benchmarks.has(spec.key)) continue;
+				// a download stops waiting at once on cancel (it goes on and stays cached)
+				ctx.stage = "loading";
+				await guard(
+					ctx,
+					getUpscaler(spec).catch(() => {}),
+				);
+				ctx.stage = "running";
+				await yieldToEventLoop();
+				throwIfCancelled(ctx);
 				await measureModel(spec);
+				benchmarked.push(spec.label);
 				computed = true;
 			}
 		}
+	} finally {
+		// benchmarks measured before a cancel are kept, in memory and in storage
+		if (computed) await saveProbe();
 	}
-	if (computed) await saveProbe();
+	await yieldToEventLoop();
+	throwIfCancelled(ctx); // cancelled during the last benchmark
 	// recommendations are recomputed from the (cached) benchmarks: a different
 	// target never re-runs the measurements
 	return buildReport(!computed, opts.targetTileMs ?? state.config.targetTileMs);
@@ -1972,14 +2060,24 @@ async function runProbe(opts) {
 
 async function handleProbe(params, requestId) {
 	const opts = normalizeProbeParams(params);
-	const setupMs = state.ready
-		? 0
-		: await setupForRequest("probe", opts.setup, requestId);
-	// In the render queue: benchmarks must not overlap renders on the GPU
-	const job = state.renderQueue.then(() => runProbe(opts));
-	state.renderQueue = job.catch(() => {});
-	const report = await job;
-	reply("probe", requestId, { status: "success", ...report, setupMs });
+	const ctx = trackRequest(
+		"probe",
+		requestId,
+		state.ready ? "queued" : "setup",
+	);
+	try {
+		const setupMs = state.ready
+			? 0
+			: await guard(ctx, setupForRequest("probe", opts.setup, requestId, ctx));
+		ctx.stage = "queued";
+		// In the render queue: benchmarks must not overlap renders on the GPU
+		const job = state.renderQueue.then(() => runProbe(opts, ctx));
+		state.renderQueue = job.catch(() => {});
+		const report = await guard(ctx, job);
+		reply("probe", requestId, { status: "success", ...report, setupMs });
+	} finally {
+		untrackRequest(ctx);
+	}
 }
 
 // ─── Auto configuration and output limit ────────────────────────────────────
@@ -2074,10 +2172,149 @@ function checkOutputSize(imageData, operations, loads, limit) {
 	return { ...limit, checked: true, expected: { width, height, pixels } };
 }
 
+// ─── Cancellation ───────────────────────────────────────────────────────────
+
+/** Minimum interval between two yields of the hook (see nextFrameHook). */
+const YIELD_EVERY_MS = 20;
+let lastYield = 0;
+
+/** Resolves after the tasks already queued (e.g. a 'cancel' message) have run. */
+function yieldToEventLoop() {
+	return new Promise((resolve) => {
+		const channel = new MessageChannel();
+		channel.port1.onmessage = () => {
+			channel.port1.close();
+			resolve();
+		};
+		channel.port2.postMessage(null);
+	});
+}
+
+/**
+ * Replacement for tf.nextFrame. With awaitNextFrame, UpscalerJS awaits it at every check
+ * between tiles: the original waits for an animation frame (~16 ms) each time, this one
+ * yields to the event loop at most every YIELD_EVERY_MS, so a 'cancel' message is
+ * received during a long operation at a negligible cost.
+ */
+function nextFrameHook() {
+	const now = performance.now();
+	if (now - lastYield < YIELD_EVERY_MS) return Promise.resolve();
+	lastYield = now;
+	return yieldToEventLoop();
+}
+
+/**
+ * Installs nextFrameHook on the tf global (UpscalerJS reads tf.nextFrame at call time).
+ * @returns {'tile'|'operation'} 'operation' when the export is read-only
+ */
+function installYieldHook() {
+	const tf = self.tf;
+	try {
+		if (tf && typeof MessageChannel === "function") {
+			tf.nextFrame = nextFrameHook;
+			if (tf.nextFrame === nextFrameHook) return "tile";
+		}
+	} catch (_) {
+		// read-only export (e.g. an ES module namespace): checks between operations only
+	}
+	return "operation";
+}
+
+/**
+ * Context of a cancellable request (render, probe).
+ * stage: 'setup' | 'queued' | 'loading' | 'running' | 'encoding'.
+ * On cancel, `early` rejects at once unless the request is using the GPU ('running',
+ * 'encoding'): that work stops by itself at the next check, so the queue never overlaps.
+ */
+function trackRequest(action, requestId, stage) {
+	const controller = new AbortController();
+	const ctx = {
+		action,
+		requestId,
+		stage,
+		controller,
+		signal: controller.signal,
+		cancelledStage: null,
+		progress: {}, // added to the CANCELLED details (e.g. probe benchmarks)
+	};
+	ctx.early = new Promise((_, reject) => {
+		controller.signal.addEventListener(
+			"abort",
+			() => {
+				ctx.cancelledStage = ctx.stage;
+				if (ctx.stage !== "running" && ctx.stage !== "encoding") {
+					reject(cancelledError(ctx));
+				}
+			},
+			{ once: true },
+		);
+	});
+	ctx.early.catch(() => {});
+	state.active.add(ctx);
+	return ctx;
+}
+
+function untrackRequest(ctx) {
+	state.active.delete(ctx);
+}
+
+/** Waits for `promise`, or rejects with CANCELLED as soon as the request is cancelled. */
+function guard(ctx, promise) {
+	return Promise.race([promise, ctx.early]);
+}
+
+function cancelledError(ctx, details = {}) {
+	const stage = ctx.cancelledStage ?? ctx.stage;
+	return new OrchestratorError(
+		"CANCELLED",
+		`The ${ctx.action} request was cancelled (stage: ${stage})`,
+		{ stage, ...ctx.progress, ...details },
+	);
+}
+
+function throwIfCancelled(ctx, details) {
+	if (ctx.signal.aborted) throw cancelledError(ctx, details);
+}
+
+function normalizeCancelParams(params) {
+	const { all = false, target } = params;
+	if (typeof all !== "boolean") {
+		throw new OrchestratorError("INVALID_PARAMS", "all must be a boolean", {
+			param: "all",
+		});
+	}
+	if (all === (target !== undefined)) {
+		throw new OrchestratorError(
+			"INVALID_PARAMS",
+			"Pass either target (the requestId to cancel) or all: true",
+			{ param: "target" },
+		);
+	}
+	return { all, target };
+}
+
+async function handleCancel(params, requestId) {
+	const opts = normalizeCancelParams(params);
+	const cancelled = [];
+	for (const ctx of state.active) {
+		if (ctx.signal.aborted) continue; // already cancelled
+		if (!opts.all && ctx.requestId !== opts.target) continue;
+		cancelled.push({
+			requestId: ctx.requestId,
+			action: ctx.action,
+			stage: ctx.stage,
+		});
+		ctx.controller.abort();
+	}
+	// sent before the CANCELLED errors (they settle in later microtasks)
+	reply("cancel", requestId, { status: "success", cancelled });
+}
+
 const HANDLERS = Object.freeze({
 	setup: handleSetup,
 	render: handleRender,
 	probe: handleProbe,
+	cancel: handleCancel,
 });
 
 // ─── Dispatcher ─────────────────────────────────────────────────────────────
@@ -2110,7 +2347,7 @@ self.addEventListener("message", async (event) => {
 				{ allowed: ALLOWED_ACTIONS },
 			);
 		}
-		assertUsable();
+		if (action !== "cancel") assertUsable();
 		await HANDLERS[action](msg, requestId);
 	} catch (err) {
 		replyError(typeof action === "string" ? action : null, requestId, err);

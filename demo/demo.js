@@ -63,9 +63,11 @@ const ui = {
 	probeForm: $("#panel-probe"),
 	probePreview: $("#probe-preview"),
 	runProbe: $("#run-probe"),
+	cancelProbe: $("#cancel-probe"),
 	renderForm: $("#panel-render"),
 	renderPreview: $("#render-preview"),
 	runRender: $("#run-render"),
+	cancelRender: $("#cancel-render"),
 	operationsList: $("#operations-list"),
 	addOperation: $("#add-operation"),
 	operationTemplate: $("#operation-template"),
@@ -102,7 +104,7 @@ const app = {
 	worker: null,
 	unusable: false,
 	nextId: 0,
-	/** requestId -> { action, sentAt } for requests without a final answer yet */
+	/** requestId -> { action, sentAt, cancelling? } for requests without a final answer yet */
 	pending: new Map(),
 	/** Sequence number of the next log entry (drives the CSS order in "stack" mode) */
 	nextEntry: 0,
@@ -134,6 +136,25 @@ function updateRunButtons() {
 	ui.runSetup.disabled = busy;
 	ui.runProbe.disabled = busy;
 	ui.runRender.disabled = busy || !render.file;
+	ui.cancelProbe.disabled = cancellableId("probe") === null;
+	ui.cancelRender.disabled = cancellableId("render") === null;
+}
+
+/** requestId of the pending request of this action not cancelled yet, or null. */
+function cancellableId(action) {
+	for (const [requestId, info] of app.pending) {
+		if (info.action === action && !info.cancelling) return requestId;
+	}
+	return null;
+}
+
+/** Sends action 'cancel' for the pending request of this action. */
+function cancelRequest(action) {
+	const target = cancellableId(action);
+	if (target === null) return;
+	app.pending.get(target).cancelling = true;
+	send({ action: "cancel", target });
+	setStatus(`Cancelling #${target} ${action}…`);
 }
 
 function createWorker() {
@@ -792,7 +813,10 @@ function showRenderResult(data) {
 
 function showRenderError(data) {
 	setRendering(false);
-	ui.renderedCaption.textContent = `Error ${data.error?.code}: ${data.error?.message}`;
+	ui.renderedCaption.textContent =
+		data.error?.code === "CANCELLED"
+			? `Render cancelled (stage: ${data.error.details?.stage}).`
+			: `Error ${data.error?.code}: ${data.error?.message}`;
 }
 
 /** Messages of the active render update "Rendered". */
@@ -903,6 +927,8 @@ function init() {
 	ui.probeForm.addEventListener("input", onProbeChange);
 	ui.probeForm.addEventListener("change", onProbeChange);
 	ui.probeForm.addEventListener("submit", onProbeSubmit);
+	ui.cancelProbe.addEventListener("click", () => cancelRequest("probe"));
+	ui.cancelRender.addEventListener("click", () => cancelRequest("render"));
 	ui.probeModelsClear.addEventListener("click", () =>
 		clearModelPicker(ui.probeModelsGroups, onProbeChange),
 	);

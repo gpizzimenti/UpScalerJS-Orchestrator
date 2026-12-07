@@ -306,6 +306,7 @@ button.primary {
 .submit-row {
 	display: flex;
 	justify-content: flex-end;
+	gap: 0.5rem;
 }
 
 /* ── Worker bar and toolbar ─────────────────────────────────────────────── */

@@ -9,6 +9,7 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
 - `render` can be sent right away: if needed, the setup runs transparently first
 - Optional model preloading (script and weights), shared with the renders that need them
 - Renders serialized in a queue, optional progress messages
+- Cancellation of renders and probes, also while a render is running (`cancel`)
 - Stop or continue when an operation fails; GPU out-of-memory and similar unrecoverable errors always stop
 - Optional console logging of every message, with images replaced by a short description
 - Device probe (capabilities and per-model benchmarks) with recommendations, optional automatic `patchSize`/`padding` and output size limit
@@ -28,6 +29,7 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
     - [Render without setup](#render-without-setup)
   - [`probe` — parameters](#probe--parameters)
     - [Report persistence](#report-persistence)
+  - [`cancel` — parameters](#cancel--parameters)
 - [Models](#models)
 - [Auto configuration and output limit](#auto-configuration-and-output-limit)
 - [Failure handling](#failure-handling)
@@ -46,6 +48,7 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
   - [Render: 2× upscaling and deblurring, result in an `<img>`](#render-2-upscaling-and-deblurring-result-in-an-img)
   - [Render from a user file, Blob output as WebP](#render-from-a-user-file-blob-output-as-webp)
   - [Render with a progress bar](#render-with-a-progress-bar)
+  - [Cancel a render](#cancel-a-render)
   - [Custom UMD model](#custom-umd-model)
   - [Probe the device](#probe-the-device)
   - [Probe, then render with the recommended settings](#probe-then-render-with-the-recommended-settings)
@@ -74,7 +77,7 @@ Every message sent with `postMessage` is an object with an `action` property.
 **Request**
 
 ```js
-{ action: 'setup' | 'render' | 'probe', requestId?: any, ...params }
+{ action: 'setup' | 'render' | 'probe' | 'cancel', requestId?: any, ...params }
 ```
 
 **Response**
@@ -94,6 +97,7 @@ Every message sent with `postMessage` is an object with an `action` property.
 | `setup`  | Loads TensorFlow.js and UpscalerJS, applies the configuration (`log`, `stopWhenFails`, `autoConfig`, `maxOutputPixels`, `targetTileMs`, `persistProbe`) and preloads models (`preloadModels`). Can be sent more than once: the libraries are loaded only the first time (`alreadyLoaded: true` afterwards), while configuration and preloading are processed every time. Optional: useful to preload libraries and models (e.g. at page load) so the first render is faster. |
 | `render` | Applies the `operations` to the image in order and returns the result. If the setup has not been done yet, it runs it first (see [Render without setup](#render-without-setup)). |
 | `probe`  | Inspects the device (capabilities, optional per-model benchmark) and returns a report with recommendations, kept in cache. Runs the setup first if needed. See [`probe` — parameters](#probe--parameters). |
+| `cancel` | Stops a `render` or `probe` (or all of them), also while a render is running. See [`cancel` — parameters](#cancel--parameters). |
 
 Any other `action` value returns `INVALID_ACTION`; a message without `action` returns `MISSING_ACTION`.
 
@@ -129,7 +133,8 @@ All parameters are validated before anything is downloaded. Versions apply **onl
 | `alreadyLoaded` | `true` if the libraries had already been loaded by a previous setup |
 | `sources` | `{ tfjs, upscaler }`: URLs actually loaded (`tfjs: 'preloaded'` if already present) |
 | `availableModels` | model names usable in `render` |
-| `config` | current configuration: `{ log, stopWhenFails }` |
+| `config` | current configuration: `{ log, stopWhenFails, autoConfig, maxOutputPixels, targetTileMs, persistProbe }` |
+| `cancelGranularity` | `'tile'` or `'operation'`: how soon a running render stops on `cancel` (see [`cancel` — parameters](#cancel--parameters)) |
 | `loadedModels` | models whose weights are loaded and cached (`name@version`) |
 | `preload` | only when `preloadModels` is given: `{ loaded: [names], failed: [{ model, error: { code, message, details } }] }` |
 | `requestedVersions` | `{ upscaler, tfjs }` used for the CDNs (`null` with `useCdnFallback: false`); only when the libraries are loaded now |
@@ -252,6 +257,38 @@ Unless `persistProbe` is `false`, the report is kept in **IndexedDB** (database 
 - **Unavailable storage** (private browsing, strict privacy settings): no error, the report lives in memory only (`persisted: false`, `storageError`).
 - **Opt out:** `persistProbe: false` in `setup`; `refresh: true` overwrites the saved report.
 
+### `cancel` — parameters
+
+Stops `render` and `probe` requests. It is processed at once, also while a render is running, and does not need the setup. Exactly one of the two parameters is required:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `target` | `any` | `requestId` of the request to cancel. Requests sent without a `requestId` can only be cancelled with `all`. |
+| `all` | `boolean` | `true`: cancels every `render` and `probe` not answered yet (running and queued). |
+
+**Success response**, always sent, also when nothing matched, and before the errors of the cancelled requests:
+
+```js
+{ action: 'cancel', requestId, status: 'success', cancelled: [{ requestId, action, stage }] }
+```
+
+The cancelled request ends with the error `CANCELLED` (`details.stage`). How soon depends on the stage it was in:
+
+| `stage` | What happens |
+|---------|--------------|
+| `setup` | Implicit setup in progress: answered at once. The setup itself cannot be stopped: it goes on in the background and the next request uses it. |
+| `queued` | Waiting for a previous render or probe: answered at once, it never runs. |
+| `loading` | Decoding the image or downloading models: answered at once. A model download goes on in the background and stays cached. |
+| `running` | Processing: stops at the next check, then answers. `details` adds `step`, `model`, `completedSteps` and `steps`, as for a failure. No image is returned. |
+| `encoding` | The image is being encoded: it is discarded when encoding ends. |
+
+**How soon a running render stops** is given by `cancelGranularity` in the setup response:
+
+- `'tile'` (normally): between two tiles of an operation. UpscalerJS checks for a cancellation between tiles only after awaiting `tf.nextFrame()`, which waits for an animation frame (about 16 ms) every time; the worker replaces `tf.nextFrame` with a function that lets pending messages in at most every 20 ms, at a negligible cost.
+- `'operation'`: between two operations, when `tf.nextFrame` cannot be replaced (e.g. a TensorFlow.js build that exports it read-only).
+
+An operation with `patchSize: null` is processed in a single step and cannot be interrupted: the render stops after it. A cancelled `probe` keeps the benchmarks measured so far, in memory and in storage, and lists them in `details.benchmarked`. A `setup` cannot be cancelled. To stop everything at once, terminate the worker (the loaded models are lost).
+
 ## Models
 
 The name to use in `model` is the global name of the UMD build. It is also accepted with the `UpscalerJS` prefix (e.g. `'UpscalerJSMaximDeblurring'`); `'default'` is equivalent to `'DefaultUpscalerJSModel'`.
@@ -355,8 +392,8 @@ In the *Action* column, **all** means `setup`, `render` and `probe` (for `render
 |------|--------|-------|
 | `INVALID_MESSAGE` | — | The message is not an object |
 | `MISSING_ACTION` | — | `action` missing or empty |
-| `INVALID_ACTION` | — | `action` other than `setup`/`render`/`probe` (`details.allowed`) |
-| `INVALID_PARAMS` | all | Missing or wrongly typed parameter, invalid URL, version or model name (`details.param`, plus `details.index` for `operations` and `preloadModels`) |
+| `INVALID_ACTION` | — | `action` other than `setup`/`render`/`probe`/`cancel` (`details.allowed`) |
+| `INVALID_PARAMS` | all, cancel | Missing or wrongly typed parameter, invalid URL, version or model name (`details.param`, plus `details.index` for `operations` and `preloadModels`) |
 | `UNSUPPORTED_WORKER` | all | Worker created as a module |
 | `IMPORT_FAILED` | all | No source could be loaded (`details.attempts`) |
 | `UNSUPPORTED_ENV` | render | APIs missing in the worker (`OffscreenCanvas`, `createImageBitmap`, `ImageData`) |
@@ -366,6 +403,7 @@ In the *Action* column, **all** means `setup`, `render` and `probe` (for `render
 | `OUTPUT_ENCODE_FAILED` | render | Error while encoding the final image |
 | `OUTPUT_TOO_LARGE` | render | The output would exceed the limit (`details.width`, `height`, `pixels`, `maxOutputPixels`, `source`); nothing was executed |
 | `WORKER_UNUSABLE` | all | The GPU context was lost earlier: terminate the worker and create a new one (`details.recreateWorker: true`) |
+| `CANCELLED` | render, probe | Stopped by `cancel` (`details.stage`; for a running render also `step`, `model`, `completedSteps`, `steps`; for a probe `benchmarked`) |
 | `UNEXPECTED_ERROR` | — | Unclassified error |
 
 Errors raised by the implicit setup of a `render` or `probe` (`INVALID_PARAMS`, `UNSUPPORTED_WORKER`, `IMPORT_FAILED`, …) carry `details.phase: 'setup'`.
@@ -542,6 +580,47 @@ const result = await send(
   }
 );
 ```
+
+### Cancel a render
+
+The helper above with an optional `AbortSignal`: aborting it sends `cancel` for that request, so a *Cancel* button and a timeout can share the same code.
+
+```js
+function send(message, transfer = [], onProgress, signal) {
+  const requestId = ++nextId;
+  return new Promise((resolve, reject) => {
+    pending.set(requestId, { resolve, reject, onProgress });
+    worker.postMessage({ ...message, requestId }, transfer);
+    // harmless if the request has already ended: 'cancel' then answers cancelled: []
+    signal?.addEventListener(
+      'abort',
+      () => worker.postMessage({ action: 'cancel', target: requestId }),
+      { once: true }
+    );
+  });
+}
+
+const controller = new AbortController();
+cancelButton.onclick = () => controller.abort();
+// cancelled by the button or after 2 minutes, whichever comes first
+const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+
+try {
+  const bitmap = await createImageBitmap(file);
+  const result = await send(
+    { action: 'render', image: bitmap, operations: [{ model: 'ESRGANThick4x' }] },
+    [bitmap],
+    undefined,
+    signal
+  );
+  output.src = result.image;
+} catch (err) {
+  if (err.code !== 'CANCELLED') throw err;
+  console.info(`render cancelled (stage: ${err.details.stage})`);
+}
+```
+
+To cancel everything not answered yet, for example when the user leaves the page section: `worker.postMessage({ action: 'cancel', all: true })`.
 
 ### Custom UMD model
 
@@ -723,6 +802,7 @@ The [demo page](https://gpizzimenti.github.io/UpScalerJS-Orchestrator/demo/) (so
   - **`setup`**: versions, configuration, models to preload;
   - **`probe`**: `benchmark`, `refresh` and `targetTileMs`, models to benchmark, and optionally the options of the setup panel as `setup` for an implicit setup;
   - **`render`**: an *Original* area where an image is chosen by click or drag and drop, a *Rendered* area with the result (side by side on wide panels, stacked on narrow ones), an editor of the `operations` (model, `patchSize`, `padding`, `modelVersion`, reorder and remove), output parameters, per-render overrides of `stopWhenFails`, `autoConfig` and `maxOutputPixels`, and optionally the setup panel options as `setup`; while the render runs, a *Rendering…* overlay with a progress bar when `reportProgress` is on; the result shows its size, type, weight and time, with a download link; choosing a new image clears the previous result;
+  - **`probe`** and **`render`** have a *Cancel* button, enabled while their request is pending, that sends `cancel` with its `requestId`;
 - the *Messages* panel lists every message sent and received, with time, `requestId`, elapsed time and the JSON body (click a message to show or hide it), filters by kind, and new messages either at the bottom (*Auto-scroll*) or at the top (*Stack on top*);
 - *Recreate worker* starts a fresh worker, needed to test different loading parameters (they apply only to the first setup) or after `WORKER_UNUSABLE`.
 
@@ -733,7 +813,8 @@ To run it locally, serve the repository root over HTTP (module scripts and worke
 - **Memory**: the final size is the product of the scale factors in the chain (e.g. 1000 px with `ESRGANSlim4x` → 4000 px). 8× variants and chains of several upscalings can exhaust GPU memory: when TensorFlow.js reports it the render stops with `gpu_out_of_memory`, but a crash of the tab cannot be caught by the worker.
 - **Auto configuration** relies on heuristics and on a short benchmark: it reduces the risk of slow tiles and oversized outputs, it does not guarantee that a render fits in GPU memory.
 - **Continuing after a failure** (`stopWhenFails: false`) makes sense for errors of a single model; it never applies to unrecoverable errors, which always stop the render.
-- **Render queue**: one render at a time; a failed render does not block the next ones.
+- **Render queue**: one render (or probe) at a time; a failed or cancelled render does not block the next ones.
+- **`tf.nextFrame`** is replaced by the worker in its own TensorFlow.js instance (see [`cancel` — parameters](#cancel--parameters)); nothing else in the worker uses it.
 - **MAXIM**: unquantized models, heavier and slower than ESRGAN; not yet verified with `upscaler@1.0.0-beta.19`.
 - **`image` as a cross-origin URL**: the server must allow CORS, otherwise `IMAGE_DECODE_FAILED`.
 
