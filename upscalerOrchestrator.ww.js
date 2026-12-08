@@ -2,6 +2,7 @@
  * upscalerOrchestrator.ww.js
  *
  * CLASSIC (non-module) Web Worker that orchestrates UpscalerJS.
+ * Version 0.1.0 (see VERSION; returned as orchestratorVersion by setup and probe)
  *
  * Built with the assistance of Claude (Anthropic, Claude Opus 5.5, via the Claude app
  * and Claude Code) — https://claude.ai
@@ -44,7 +45,8 @@
  * UpscalerJS (UMD) requires TensorFlow.js as the global `tf`: it is loaded first.
  *
  * Success response:
- *   { status: 'success', alreadyLoaded, sources, availableModels, config, loadedModels,
+ *   { status: 'success', orchestratorVersion, alreadyLoaded, sources, availableModels,
+ *     config, loadedModels,
  *     preload?: { loaded: [names], failed: [{ model, error }] },
  *     cancelGranularity, requestedVersions, tfVersion, failedAttempts }
  *     (last three only when loading now)
@@ -128,7 +130,8 @@
  *              for the recommendations of this report only; the configuration is unchanged
  *   setup      object (optional): params for an implicit setup
  * Success response:
- *   { status: 'success', capabilities: { backend, webgl, webgpu, hardwareConcurrency,
+ *   { status: 'success', orchestratorVersion, capabilities: { backend, webgl, webgpu,
+ *     hardwareConcurrency,
  *     deviceMemory, gpuRenderer }, benchmarks: { [model]: { msPerTile, firstRunMs, ... } },
  *     recommendations: { tier, maxOutputPixels, targetTileMs, models: { [model]:
  *     { patchSize, padding, estimatedTileMs } }, discouraged: [{ model, reason }] },
@@ -192,6 +195,9 @@
 
 // biome-ignore lint/suspicious/noRedundantUseStrict: no explanation
 "use strict";
+
+/** Version of this worker (semver): returned as orchestratorVersion by setup and probe. */
+const VERSION = "0.1.0";
 
 const ALLOWED_ACTIONS = Object.freeze(["setup", "render", "probe", "cancel"]);
 
@@ -798,6 +804,7 @@ async function runSetup(params) {
 		preloadSpecs.length > 0 ? await preloadModels(preloadSpecs) : undefined;
 
 	return {
+		orchestratorVersion: VERSION,
 		...base,
 		config: { ...state.config },
 		loadedModels: [...state.loadedModels],
@@ -1933,6 +1940,7 @@ function computeRecommendations(target = state.config.targetTileMs) {
 function buildReport(fromCache, targetTileMs) {
 	const { capabilities, benchmarks, probedAt } = state.probe;
 	return {
+		orchestratorVersion: VERSION,
 		capabilities,
 		benchmarks: Object.fromEntries(
 			[...benchmarks.values()].map((bench) => [bench.model, bench]),

@@ -15,6 +15,8 @@ A Web Worker that runs [UpscalerJS](https://upscalerjs.com) off the main thread:
 - Device probe (capabilities and per-model benchmarks) with recommendations, optional automatic `patchSize`/`padding` and output size limit
 - Structured errors with code and diagnosis (network/CORS, HTTP, script)
 
+**Version:** 0.1.0, returned as `orchestratorVersion` by `setup` and `probe`.
+
 **Live demo:** [gpizzimenti.github.io/UpScalerJS-Orchestrator/demo](https://gpizzimenti.github.io/UpScalerJS-Orchestrator/demo/) — see [Demo](#demo).
 
 ## Contents
@@ -130,6 +132,7 @@ All parameters are validated before anything is downloaded. Versions apply **onl
 
 | Field | Description |
 |-------|-------------|
+| `orchestratorVersion` | version of the worker (e.g. `'0.1.0'`), to check which build a page is talking to |
 | `alreadyLoaded` | `true` if the libraries had already been loaded by a previous setup |
 | `sources` | `{ tfjs, upscaler }`: URLs actually loaded (`tfjs: 'preloaded'` if already present) |
 | `availableModels` | model names usable in `render` |
@@ -197,7 +200,7 @@ Every `progress` message has a `phase` property:
 // phase 'setup': only when this render triggered the setup; always sent, once, before the render starts
 // same content as the setup action response (including config, loadedModels and preload), plus setupMs
 { action: 'render', requestId, status: 'progress', phase: 'setup',
-  alreadyLoaded: false, sources, availableModels, config, loadedModels, preload?,
+  orchestratorVersion, alreadyLoaded: false, sources, availableModels, config, loadedModels, preload?,
   requestedVersions, tfVersion, failedAttempts, setupMs }
 
 // phase 'render': only with reportProgress: true
@@ -233,6 +236,7 @@ The report is kept in the worker: later probes return it (`fromCache: true`) and
 
 | Field | Description |
 |-------|-------------|
+| `orchestratorVersion` | version of the worker, as in the `setup` response |
 | `capabilities` | `{ backend, webgl, webgpu, hardwareConcurrency, deviceMemory, gpuRenderer }`: TensorFlow.js backend (`'webgl'`, `'cpu'`, …); `webgl: { version, maxTextureSize, float32Render }` (WebGL backend only); `webgpu: { available, adapter, limits }` when the browser exposes WebGPU; `deviceMemory` exists only in Chromium browsers and is approximate (max 8); `gpuRenderer` may be masked by the browser |
 | `benchmarks` | `{ [model]: { model, key, tileSize: 64, msPerTile, firstRunMs, measuredAt } }`, or `error: { code, message }` when the benchmark failed |
 | `recommendations` | `{ tier, maxOutputPixels, targetTileMs, models: { [model]: { patchSize, padding, estimatedTileMs } }, discouraged: [{ model, reason }] }` (see [Auto configuration and output limit](#auto-configuration-and-output-limit)) |
